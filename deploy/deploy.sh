@@ -16,7 +16,7 @@ SSH_HOST="${SSH_HOST:-ubuntu@158.69.221.107}"
 SITES_DIR="${SITES_DIR:-/var/www/distrofy-webapp/infra/caddy/sites}"
 GATEWAY="${GATEWAY:-distrofy-gateway}"
 export STALWART_URL="${STALWART_URL:-https://mail.distrofyent.com}"
-SNAPSHOT_TYPES=(SystemSettings NetworkListener MtaRoute AcmeProvider DnsServer Domain)
+SNAPSHOT_TYPES=(SystemSettings NetworkListener MtaRoute MtaOutboundStrategy AcmeProvider DnsServer Domain)
 
 need_cli() {
   command -v stalwart-cli >/dev/null || { echo "stalwart-cli not found: https://stalw.art/docs/management/cli/" >&2; exit 1; }

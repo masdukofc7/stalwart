@@ -24,13 +24,16 @@ Network layout:
   Stalwart sees real client IPs (brute-force blocking works). Only the Docker network `10.0.2.0/24`
   may reach `:10443`.
 - Plain HTTP `:8080` is bound to localhost only.
-- Outbound delivery is IPv4-only (the IPv6 address has no reverse DNS).
+- Outbound delivery is IPv4-only (the IPv6 address has no reverse DNS). Remote recipients are sent
+through **Amazon SES** (smart host route `ses` in `stalwart/plan.ndjson`); local domains stay on
+Stalwart. Setup and domain provisioning: [`ses/README.md`](ses/README.md).
 
 DNS lives in Cloudflare. Stalwart manages the mail records itself through a scoped API token
 (Zone:Read + DNS:Edit, IP-restricted to the server's IPv4 and IPv6): MX, SPF, DKIM (rotated every 90 days),
-DMARC, MTA-STS, TLS-RPT, SRV and autoconfig. CAA is deliberately not published. `mail.distrofyent.com`
-is an A record that must stay **DNS only** (grey cloud). TLS certificates come from Let's Encrypt via
-DNS-01, so Stalwart never needs ports 80/443.
+DMARC, MTA-STS, TLS-RPT, SRV and autoconfig. CAA is deliberately not published. SES-only records
+(Easy DKIM CNAMEs and `bounce.<domain>` MAIL FROM) are published by `ses/provision_domain.py`, not
+by Stalwart. `mail.distrofyent.com` is an A record that must stay **DNS only** (grey cloud). TLS
+certificates come from Let's Encrypt via DNS-01, so Stalwart never needs ports 80/443.
 
 ## Deploying
 
@@ -64,7 +67,8 @@ secrets; the Cloudflare token is stored only on the server (WebUI › Settings �
   address; mail apps configure themselves from address + password.
 - **Add a brand domain:** add the zone to the Cloudflare token, then WebUI › Management › Domains with
   DNS management *Automatic* (Cloudflare provider, every record type except CAA) and certificate
-  management *Automatic*. Run `deploy/deploy.sh snapshot` afterwards.
+  management *Automatic*. Then provision SES with `python ses/provision_domain.py <domain>` (see
+  [`ses/README.md`](ses/README.md)). Run `deploy/deploy.sh snapshot` afterwards.
 - **Upgrade Stalwart:** sync the fork, read the new `CHANGELOG.md` entries (and `UPGRADING/` for 0.x),
   then replace `/usr/local/bin/stalwart` and restart. Moving from 0.16.x to 1.x is **not** an in-place
   upgrade: 1.0 uses a new database layout, so follow the
