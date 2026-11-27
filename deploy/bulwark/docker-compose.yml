@@ -1,0 +1,43 @@
+# Bulwark webmail (JMAP client for Stalwart).
+# Run on the VPS next to distrofy-gateway so Caddy can reach it on distrofy-net.
+#
+#   cd /var/www/stalwart-deploy/bulwark   # or wherever you copy this folder
+#   docker compose up -d
+#
+# Then add caddy/webmail.caddy via deploy/deploy.sh and create DNS for webmail.distrofyent.com.
+
+services:
+  bulwark:
+    image: ghcr.io/bulwarkmail/webmail:1
+    container_name: bulwark
+    restart: unless-stopped
+    environment:
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+      # Browser talks JMAP straight to Stalwart on this public URL.
+      JMAP_SERVER_URL: https://mail.distrofyent.com
+    volumes:
+      - bulwark-data:/app/data
+    networks:
+      - distrofy-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://127.0.0.1:3000/api/health",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  bulwark-data:
+
+networks:
+  distrofy-net:
+    external: true

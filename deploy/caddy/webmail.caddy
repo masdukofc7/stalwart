@@ -1,0 +1,21 @@
+# Bulwark webmail UI. Container name "bulwark" on distrofy-net (see deploy/bulwark/).
+# Copy next to mail.caddy under distrofy-webapp infra/caddy/sites/.
+webmail.distrofyent.com {
+	handle /robots.txt {
+		respond <<TXT
+			User-agent: *
+			Disallow: /
+			TXT 200
+	}
+
+	handle {
+		reverse_proxy bulwark:3000
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Robots-Tag "noindex, nofollow, noarchive, nosnippet"
+		Referrer-Policy no-referrer
+	}
+}

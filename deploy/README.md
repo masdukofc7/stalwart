@@ -15,6 +15,7 @@ from upstream without conflicts. The server runs the official release binary; no
 | All other settings | Inside the data store; managed with `stalwart/plan.ndjson` |
 | Logs | `/var/log/stalwart/` |
 | Web access | Shared Caddy gateway of distrofy-webapp (`distrofy-gateway` container) via `infra/caddy/sites/mail.caddy` |
+| Webmail (Bulwark) | Docker on `distrofy-net`; public URL `https://webmail.distrofyent.com` — see [`bulwark/README.md`](bulwark/README.md) |
 
 Network layout:
 
