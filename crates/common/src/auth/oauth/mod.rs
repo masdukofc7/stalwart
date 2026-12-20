@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod grant;
 pub mod introspect;
 pub mod oidc;
+pub mod pages;
 pub mod registration;
 pub mod scope;
 pub mod token;
@@ -45,6 +46,10 @@ const SUPPORTED_SCOPES: &[&str] = &[
     SCOPE_FILES,
 ];
 
+pub fn is_issued_code(code: &str) -> bool {
+    code.len() == DEVICE_CODE_LEN && code.bytes().all(|ch| ch.is_ascii_alphanumeric())
+}
+
 pub fn supported_scopes(serves_files: bool) -> &'static [&'static str] {
     match SUPPORTED_SCOPES.split_last() {
         Some((_, without_files)) if !serves_files => without_files,
@@ -59,7 +64,6 @@ pub enum GrantType {
     LiveTracing,
     LiveMetrics,
     LiveDelivery,
-    Rsvp,
 }
 
 impl GrantType {
@@ -70,7 +74,6 @@ impl GrantType {
             GrantType::LiveTracing => "live_tracing",
             GrantType::LiveMetrics => "live_metrics",
             GrantType::LiveDelivery => "live_delivery",
-            GrantType::Rsvp => "rsvp",
         }
     }
 
@@ -81,7 +84,6 @@ impl GrantType {
             GrantType::LiveTracing => 2,
             GrantType::LiveMetrics => 3,
             GrantType::LiveDelivery => 4,
-            GrantType::Rsvp => 5,
         }
     }
 
@@ -92,7 +94,6 @@ impl GrantType {
             2 => Some(GrantType::LiveTracing),
             3 => Some(GrantType::LiveMetrics),
             4 => Some(GrantType::LiveDelivery),
-            5 => Some(GrantType::Rsvp),
             _ => None,
         }
     }

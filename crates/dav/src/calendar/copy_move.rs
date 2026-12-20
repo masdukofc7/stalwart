@@ -19,18 +19,19 @@ use crate::{
     file::DavFileResource,
 };
 use common::{
-    DavName, GroupwareResources, Server,
-    auth::AccessToken,
+    ArchivedDavName, DavName, GroupwareResources, Server,
+    auth::{AccessToken, AccountInfo},
     storage::{batch::MAX_BATCH_DOCUMENTS, index::PresenceFlags, metadata::StoredEntry},
 };
 use dav_proto::{Depth, RequestHeaders};
 use groupware::{
-    DestroyArchive,
+    DestroyArchive, Disposal,
     cache::GroupwareCache,
     calendar::{
         CALENDAR_SUBSCRIBED, Calendar, CalendarEvent, CalendarEventContent, CalendarPreferences,
         EVENT_HAS_ALARMS, Timezone,
         alerts::{CalendarSettings, DefaultAlertsResolver},
+        attendee_view::{AttendeeView, AttendeeViewResolver, AttendeeViewTarget},
         identity::{CalendarAddresses, ParticipantIdentityAddresses},
         privacy::{EventPrivacy, EventViewer},
         rights::{EventAcl, StoredEventOwnership},
@@ -91,21 +92,6 @@ impl CalendarCopyMoveRequestHandler for Server {
         let from_resource = from_resources
             .by_path(from_resource_name)
             .ok_or(DavError::Code(StatusCode::NOT_FOUND))?;
-        #[cfg(not(any(feature = "dev_mode", stalwart_tests)))]
-        if is_move
-            && from_resource.is_container()
-            && self
-                .core
-                .groupware
-                .default_calendar_name
-                .as_ref()
-                .is_some_and(|name| name == from_resource_name)
-        {
-            return Err(DavError::Condition(crate::DavErrorCondition::new(
-                StatusCode::FORBIDDEN,
-                dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
-            )));
-        }
 
         // Validate ACL
         let is_from_owner = access_token.is_member(from_account_id);
@@ -641,6 +627,23 @@ async fn copy_event(
     let changed_by = access_token.changed_by();
     let event_flags = event.inner.flags.to_native();
     let mut quota = NotificationQuota::default();
+    if to_document_id.is_some() {
+        let account_info = server
+            .account_info(access_token.account_id())
+            .await
+            .caused_by(trc::location!())?;
+        delete_overwritten_event(
+            server,
+            access_token,
+            &account_info,
+            to_account_id,
+            to_document_id,
+            to_calendar_id,
+            &mut quota,
+            &mut batch,
+        )
+        .await?;
+    }
     if from_account_id == to_account_id {
         let mut new_event = event
             .deserialize::<CalendarEvent>()
@@ -715,6 +718,20 @@ async fn copy_event(
         new_content
             .preferences
             .retain(|preferences| preferences.account_id == access_token.account_id());
+        AttendeeViewResolver::default()
+            .apply(
+                server,
+                access_token,
+                AttendeeViewTarget {
+                    resources: None,
+                    account_id: from_account_id,
+                    flags: event_flags,
+                    calendar_ids: event.inner.names.iter().map(ArchivedDavName::parent_id),
+                },
+                &mut new_content.data.event,
+            )
+            .await
+            .caused_by(trc::location!())?;
         let next_email_alarms = server
             .next_event_alarms(
                 to_account_id,
@@ -795,65 +812,12 @@ async fn copy_event(
             .caused_by(trc::location!())?;
     }
 
-    let response = if let Some(to_document_id) = to_document_id {
-        // Overwrite event on destination
-        let event_ = server
-            .store()
-            .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
-                to_account_id,
-                Collection::CalendarEvent,
-                to_document_id,
-            ))
-            .await
-            .caused_by(trc::location!())?;
-        if let Some(event_) = event_ {
-            let event = event_
-                .to_unarchived::<CalendarEvent>()
-                .caused_by(trc::location!())?;
-            let account_info = server
-                .account_info(access_token.account_id())
-                .await
-                .caused_by(trc::location!())?;
-
-            server
-                .notify_calendar_removal(
-                    access_token,
-                    to_account_id,
-                    to_document_id,
-                    to_calendar_id,
-                    event.inner.flags.to_native(),
-                    &mut quota,
-                    &mut batch,
-                )
-                .await
-                .caused_by(trc::location!())?;
-            DestroyArchive(event)
-                .delete(
-                    server,
-                    &account_info,
-                    to_account_id,
-                    to_document_id,
-                    to_calendar_id,
-                    None,
-                    None,
-                    false,
-                    &mut batch,
-                )
-                .await
-                .caused_by(trc::location!())?;
-        }
-
-        Ok(HttpResponse::new(StatusCode::NO_CONTENT))
-    } else {
-        Ok(HttpResponse::new(StatusCode::CREATED))
-    };
-
     server
         .commit_batch(batch)
         .await
         .caused_by(trc::location!())?;
 
-    response
+    Ok(HttpResponse::new(overwrite_status(to_document_id)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -906,6 +870,23 @@ async fn move_event(
             Some(event.inner.uid.as_str()).filter(|uid| !uid.is_empty()),
         )?;
     }
+    if from_account_id == to_account_id
+        && from_calendar_id != to_calendar_id
+        && AttendeeView::is_widened_by_refiling(
+            event.inner.flags.to_native(),
+            EventViewer::of(access_token, from_account_id),
+            to_resources,
+            access_token,
+            event.inner.calendar_ids(),
+            event
+                .inner
+                .calendar_ids()
+                .filter(|calendar_id| *calendar_id != from_calendar_id)
+                .chain([to_calendar_id]),
+        )
+    {
+        return Err(DavError::Code(StatusCode::FORBIDDEN));
+    }
     let checked_content = if from_account_id != to_account_id || from_calendar_id != to_calendar_id
     {
         server
@@ -927,6 +908,17 @@ async fn move_event(
     let mut batch = BatchBuilder::new();
     let event_flags = event.inner.flags.to_native();
     let mut quota = NotificationQuota::default();
+    delete_overwritten_event(
+        server,
+        access_token,
+        &account_info,
+        to_account_id,
+        to_document_id,
+        to_calendar_id,
+        &mut quota,
+        &mut batch,
+    )
+    .await?;
     if from_calendar_id != to_calendar_id || from_account_id != to_account_id {
         server
             .notify_calendar_removal(
@@ -1021,6 +1013,20 @@ async fn move_event(
         new_content
             .preferences
             .retain(|preferences| preferences.account_id == access_token.account_id());
+        AttendeeViewResolver::default()
+            .apply(
+                server,
+                access_token,
+                AttendeeViewTarget {
+                    resources: None,
+                    account_id: from_account_id,
+                    flags: event_flags,
+                    calendar_ids: event.inner.names.iter().map(ArchivedDavName::parent_id),
+                },
+                &mut new_content.data.event,
+            )
+            .await
+            .caused_by(trc::location!())?;
         let next_email_alarms = server
             .next_event_alarms(
                 to_account_id,
@@ -1082,6 +1088,7 @@ async fn move_event(
                 &mut AlarmTasks::None,
                 from_resource_path.into(),
                 &source_cleanup,
+                Disposal::Discard,
                 &mut batch,
             )
             .await
@@ -1132,61 +1139,78 @@ async fn move_event(
             .caused_by(trc::location!())?;
     }
 
-    let response = if let Some(to_document_id) = to_document_id {
-        // Overwrite event on destination
-        let event_ = server
-            .store()
-            .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
-                to_account_id,
-                Collection::CalendarEvent,
-                to_document_id,
-            ))
-            .await
-            .caused_by(trc::location!())?;
-        if let Some(event_) = event_ {
-            let event = event_
-                .to_unarchived::<CalendarEvent>()
-                .caused_by(trc::location!())?;
-
-            server
-                .notify_calendar_removal(
-                    access_token,
-                    to_account_id,
-                    to_document_id,
-                    to_calendar_id,
-                    event.inner.flags.to_native(),
-                    &mut quota,
-                    &mut batch,
-                )
-                .await
-                .caused_by(trc::location!())?;
-            DestroyArchive(event)
-                .delete(
-                    server,
-                    &account_info,
-                    to_account_id,
-                    to_document_id,
-                    to_calendar_id,
-                    None,
-                    None,
-                    false,
-                    &mut batch,
-                )
-                .await
-                .caused_by(trc::location!())?;
-        }
-
-        Ok(HttpResponse::new(StatusCode::NO_CONTENT))
-    } else {
-        Ok(HttpResponse::new(StatusCode::CREATED))
-    };
-
     server
         .commit_batch(batch)
         .await
         .caused_by(trc::location!())?;
 
-    response
+    Ok(HttpResponse::new(overwrite_status(to_document_id)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delete_overwritten_event(
+    server: &Server,
+    access_token: &AccessToken,
+    account_info: &AccountInfo,
+    account_id: u32,
+    document_id: Option<u32>,
+    calendar_id: u32,
+    quota: &mut NotificationQuota,
+    batch: &mut BatchBuilder,
+) -> crate::Result<()> {
+    let Some(document_id) = document_id else {
+        return Ok(());
+    };
+    let Some(event_) = server
+        .store()
+        .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
+            account_id,
+            Collection::CalendarEvent,
+            document_id,
+        ))
+        .await
+        .caused_by(trc::location!())?
+    else {
+        return Ok(());
+    };
+    let event = event_
+        .to_unarchived::<CalendarEvent>()
+        .caused_by(trc::location!())?;
+    server
+        .notify_calendar_removal(
+            access_token,
+            account_id,
+            document_id,
+            calendar_id,
+            event.inner.flags.to_native(),
+            quota,
+            batch,
+        )
+        .await
+        .caused_by(trc::location!())?;
+    DestroyArchive(event)
+        .delete(
+            server,
+            account_info,
+            account_id,
+            document_id,
+            calendar_id,
+            None,
+            None,
+            false,
+            batch,
+        )
+        .await
+        .caused_by(trc::location!())?;
+    Ok(())
+}
+
+fn overwrite_status(to_document_id: Option<u32>) -> StatusCode {
+    if to_document_id.is_some() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::CREATED
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1261,6 +1285,15 @@ async fn copy_container(
     new_name: &str,
     remove_source: bool,
 ) -> crate::Result<HttpResponse> {
+    #[cfg(not(any(feature = "dev_mode", stalwart_tests)))]
+    if remove_source && server.default_calendar_id(from_account_id).await? == Some(from_document_id)
+    {
+        return Err(DavError::Condition(crate::DavErrorCondition::new(
+            StatusCode::FORBIDDEN,
+            dav_proto::schema::response::CalCondition::DefaultCalendarNeeded,
+        )));
+    }
+
     // Fetch calendar
     let calendar_ = server
         .store()
@@ -1478,6 +1511,7 @@ async fn copy_container(
     from_children_ids.sort_unstable();
     from_children_ids.dedup();
     let is_cross_account = from_account_id != to_account_id;
+    let mut attendee_view = AttendeeViewResolver::default();
     let alarm_ids = from_resources.event_ids_with_flags(EVENT_HAS_ALARMS);
     let mut content_ids = Vec::new();
     for chunk in from_children_ids.chunks(MAX_BATCH_DOCUMENTS) {
@@ -1583,6 +1617,24 @@ async fn copy_container(
                     new_content
                         .preferences
                         .retain(|preferences| preferences.account_id == access_token.account_id());
+                    attendee_view
+                        .apply(
+                            server,
+                            access_token,
+                            AttendeeViewTarget {
+                                resources: Some(from_resources),
+                                account_id: from_account_id,
+                                flags: event.inner.flags.to_native(),
+                                calendar_ids: event
+                                    .inner
+                                    .names
+                                    .iter()
+                                    .map(ArchivedDavName::parent_id),
+                            },
+                            &mut new_content.data.event,
+                        )
+                        .await
+                        .caused_by(trc::location!())?;
                     let next_email_alarms = server
                         .next_event_alarms(
                             to_account_id,
@@ -1608,6 +1660,7 @@ async fn copy_container(
                                 &mut tasks,
                                 None,
                                 &source_cleanup,
+                                Disposal::Discard,
                                 &mut batch,
                             )
                             .await

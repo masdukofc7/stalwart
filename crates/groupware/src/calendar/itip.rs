@@ -5,21 +5,23 @@
  */
 
 use crate::{
-    RFC_3986, SizeWriter,
+    SizeWriter,
     cache::GroupwareCache,
     calendar::{
-        CalendarEvent, CalendarEventContent, CalendarEventData, CalendarEventNotification,
-        CalendarEventNotificationContent, ChangedBy, EVENT_HIDE_ATTENDEES,
-        EVENT_NOTIFICATION_IS_CHANGE,
+        ArchivedCalendarEventContent, CalendarEvent, CalendarEventContent, CalendarEventData,
+        CalendarEventNotification, CalendarEventNotificationContent, ChangedBy,
+        EVENT_HIDE_ATTENDEES, EVENT_NOTIFICATION_IS_CHANGE,
         alerts::DefaultAlertsResolver,
+        booking::{BookingRequest, ResourceBookingHandler},
+        expand::SECONDS_PER_DAY,
         notification::NotificationAudience,
         privacy::{EventPrivacy, ICalendarPrivacy},
         schedule::{AlarmTasks, EventAlarmScheduler, EventAlarmUsers},
         storage::NotificationQuota,
     },
     scheduling::{
-        InstanceId, ItipError, ItipMessage, ItipSnapshots,
-        format::{DateStyle, TextFormatter, hyperlink},
+        Email, InstanceId, ItipEntryValue, ItipError, ItipMessage, ItipSnapshots,
+        format::hyperlink,
         inbound::{
             MergeAction, MergeResult, itip_add_uninvited_attendee, itip_import_message,
             itip_merge_changes, itip_method, itip_process_message,
@@ -28,25 +30,33 @@ use crate::{
         recipient::RecipientPolicy,
         snapshot::itip_snapshot,
     },
+    strip_mailto_scheme,
 };
 use calcard::{
     common::{IanaString, PartialDateTime, timezone::Tz},
     icalendar::{
-        ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarEntry, ICalendarMethod,
-        ICalendarParameter, ICalendarParameterName, ICalendarParameterValue,
-        ICalendarParticipationRole, ICalendarParticipationStatus, ICalendarProperty,
-        ICalendarValue,
+        ArchivedICalendarProperty, ICalendar, ICalendarComponent, ICalendarComponentType,
+        ICalendarEntry, ICalendarMethod, ICalendarParameter, ICalendarParameterName,
+        ICalendarParameterValue, ICalendarParticipationRole, ICalendarParticipationStatus,
+        ICalendarProperty, ICalendarValue,
     },
 };
 use common::{
     DavName, Server,
-    auth::{AccessToken, AccountInfo, oauth::GrantType},
-    i18n,
+    auth::{
+        AccessToken, AccountInfo,
+        link_token::{LinkToken, RsvpClaim},
+    },
+    brand::public::LocalizedBrand,
 };
 use compact_str::ToCompactString;
-use registry::schema::enums::{Permission, StorageQuota};
+use registry::schema::{
+    enums::{Permission, StorageQuota},
+    structs::AutomaticBooking,
+};
 use std::{net::IpAddr, ops::RangeInclusive, time::Duration};
 use store::{
+    ValueKey,
     rand::{self, RngExt},
     write::{Archive, ArchiveBytes, BatchBuilder, now, serialize::rkyv_deserialize},
 };
@@ -87,6 +97,12 @@ pub enum ItipSendStatus {
     EventInPast,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItipAutoAdd {
+    Policy,
+    Consented,
+}
+
 pub trait ItipIngest: Sync + Send {
     fn itip_ingest(
         &self,
@@ -95,23 +111,49 @@ pub trait ItipIngest: Sync + Send {
         origin: ItipOrigin,
         recipient: &str,
         itip_message: &str,
+    ) -> impl Future<Output = Result<Option<ItipMessage<ICalendar>>, ItipIngestError>> + Send {
+        self.itip_ingest_with(
+            account_info,
+            sender,
+            origin,
+            recipient,
+            itip_message,
+            ItipAutoAdd::Policy,
+        )
+    }
+
+    fn itip_ingest_with(
+        &self,
+        account_info: &AccountInfo,
+        sender: &str,
+        origin: ItipOrigin,
+        recipient: &str,
+        itip_message: &str,
+        auto_add: ItipAutoAdd,
     ) -> impl Future<Output = Result<Option<ItipMessage<ICalendar>>, ItipIngestError>> + Send;
+
+    fn itip_updates_known_event(
+        &self,
+        account_id: u32,
+        sender: &str,
+        recipient: &str,
+        itip_message: &str,
+    ) -> impl Future<Output = trc::Result<bool>> + Send;
 
     fn http_rsvp_url(
         &self,
         account_id: u32,
-        account_name: &str,
         document_id: u32,
         attendee: &str,
-    ) -> impl Future<Output = Option<ItipRsvpUrl>> + Send;
+    ) -> Option<ItipRsvpUrl>;
 
     fn http_rsvp_handle(
         &self,
         request: RsvpRequest,
-        language: &str,
         remote_ip: IpAddr,
-    ) -> impl Future<Output = trc::Result<RsvpResponse>> + Send;
+    ) -> impl Future<Output = trc::Result<Result<RsvpReply, RsvpError>>> + Send;
 
+    #[allow(clippy::too_many_arguments)]
     fn itip_ingest_once(
         &self,
         account_info: &AccountInfo,
@@ -119,6 +161,8 @@ pub trait ItipIngest: Sync + Send {
         origin: ItipOrigin,
         recipient: &str,
         itip_message: &str,
+        auto_add: ItipAutoAdd,
+        booking_policy: Option<&AutomaticBooking>,
     ) -> impl Future<Output = Result<Option<ItipMessage<ICalendar>>, ItipIngestError>> + Send;
 
     fn itip_ingest_forward(
@@ -153,7 +197,8 @@ pub trait ItipIngest: Sync + Send {
         itip: ICalendar,
         changed_by: ChangedBy,
         is_organizer_update: bool,
-    ) -> impl Future<Output = Result<(), ItipIngestError>> + Send;
+        booking: Option<BookingRequest<'_>>,
+    ) -> impl Future<Output = Result<Option<ItipMessage<ICalendar>>, ItipIngestError>> + Send;
     fn http_rsvp_sync_attendee_copy(
         &self,
         target: RsvpTarget,
@@ -163,30 +208,150 @@ pub trait ItipIngest: Sync + Send {
 
     fn http_rsvp_attendee_copy(
         &self,
-        rsvp: &RsvpToken,
+        rsvp: &RsvpClaim,
         uid: &str,
+        organizer: &str,
         remote_ip: IpAddr,
     ) -> impl Future<Output = trc::Result<Option<RsvpTarget>>> + Send;
 
-    fn decode_rsvp_token(
-        &self,
-        token: &str,
-    ) -> impl Future<Output = Result<RsvpToken, RsvpError>> + Send;
+    fn decode_rsvp_token(&self, token: &str) -> Result<RsvpClaim, RsvpError>;
 }
 
 impl ItipIngest for Server {
-    async fn itip_ingest(
+    async fn itip_updates_known_event(
+        &self,
+        account_id: u32,
+        sender: &str,
+        recipient: &str,
+        itip_message: &str,
+    ) -> trc::Result<bool> {
+        let Ok(itip) = ICalendar::parse(itip_message) else {
+            return Ok(false);
+        };
+        let from_organizer = match itip_method(&itip) {
+            Ok(ICalendarMethod::Request | ICalendarMethod::Cancel) => true,
+            Ok(ICalendarMethod::Reply | ICalendarMethod::Counter | ICalendarMethod::Refresh) => {
+                false
+            }
+            _ => return Ok(false),
+        };
+        let Some(uid) = itip.uids().next() else {
+            return Ok(false);
+        };
+        let Some(document_id) = self
+            .document_ids_matching(
+                account_id,
+                Collection::CalendarEvent,
+                CalendarEventField::Uid,
+                uid.as_bytes(),
+            )
+            .await
+            .caused_by(trc::location!())?
+            .iter()
+            .next()
+        else {
+            return Ok(false);
+        };
+        let Some(content) = self
+            .store()
+            .get_value::<Archive<ArchiveBytes>>(ValueKey::property(
+                account_id,
+                Collection::CalendarEvent,
+                document_id,
+                CalendarEventField::Content,
+            ))
+            .await
+            .caused_by(trc::location!())?
+        else {
+            return Ok(false);
+        };
+        let content = content
+            .unarchive::<CalendarEventContent>()
+            .caused_by(trc::location!())?;
+
+        let organizer_address = if from_organizer { sender } else { recipient };
+        let mut organizer_matches = None;
+        let mut sender_is_attendee = false;
+        let mut delegated_by_recipient = false;
+        for entry in content
+            .data
+            .event
+            .components
+            .iter()
+            .filter(|component| component.component_type.is_scheduling_object())
+            .flat_map(|component| component.entries.iter())
+        {
+            let is_organizer = match entry.name {
+                ArchivedICalendarProperty::Organizer => true,
+                ArchivedICalendarProperty::Attendee => false,
+                _ => continue,
+            };
+            let Some(address) = entry
+                .values
+                .first()
+                .and_then(|value| value.as_text())
+                .map(strip_mailto_scheme)
+            else {
+                continue;
+            };
+            if is_organizer {
+                let matches = address.eq_ignore_ascii_case(organizer_address);
+                if from_organizer && !matches {
+                    return Ok(false);
+                }
+                organizer_matches = Some(organizer_matches.unwrap_or(true) && matches);
+            } else if !from_organizer && address.eq_ignore_ascii_case(sender) {
+                sender_is_attendee = true;
+                delegated_by_recipient |= entry
+                    .parameters(&ICalendarParameterName::DelegatedFrom)
+                    .filter_map(|value| value.as_text())
+                    .any(|value| strip_mailto_scheme(value).eq_ignore_ascii_case(recipient));
+            }
+        }
+
+        let organizer_matches = organizer_matches == Some(true);
+        Ok(if from_organizer {
+            organizer_matches
+        } else {
+            sender_is_attendee && (organizer_matches || delegated_by_recipient)
+        })
+    }
+
+    async fn itip_ingest_with(
         &self,
         account_info: &AccountInfo,
         sender: &str,
         origin: ItipOrigin,
         recipient: &str,
         itip_message: &str,
+        auto_add: ItipAutoAdd,
     ) -> Result<Option<ItipMessage<ICalendar>>, ItipIngestError> {
+        let policy = match auto_add {
+            ItipAutoAdd::Policy => self.resource_booking_policy(account_info).await?,
+            ItipAutoAdd::Consented => None,
+        };
+        let (booking_policy, booking_lock) = match policy {
+            Some(policy) => match self.lock_resource_booking(account_info.account_id()).await {
+                Ok(lock) => (Some(policy), Some(lock)),
+                Err(err) => {
+                    trc::error!(err.caused_by(trc::location!()));
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
         let mut attempt = 1;
-        loop {
+        let result = loop {
             match self
-                .itip_ingest_once(account_info, sender, origin, recipient, itip_message)
+                .itip_ingest_once(
+                    account_info,
+                    sender,
+                    origin,
+                    recipient,
+                    itip_message,
+                    auto_add,
+                    booking_policy.as_ref(),
+                )
                 .await
             {
                 Err(ItipIngestError::Internal(err))
@@ -196,58 +361,49 @@ impl ItipIngest for Server {
                     let backoff = rand::rng().random_range(WRITE_RETRY_BACKOFF_MS);
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
-                result => return result,
+                result => break result,
             }
+        };
+        if let Some(lock) = booking_lock {
+            lock.release().await;
         }
+        result
     }
 
-    async fn http_rsvp_url(
+    fn http_rsvp_url(
         &self,
         account_id: u32,
-        account_name: &str,
         document_id: u32,
         attendee: &str,
     ) -> Option<ItipRsvpUrl> {
-        if let Some(base_url) = &self.core.groupware.itip_http_rsvp_url {
-            match self
-                .encode_access_token(
-                    GrantType::Rsvp,
-                    account_id,
-                    account_name,
-                    self.core.groupware.itip_http_rsvp_expiration,
-                    Some(&format!("{attendee};{document_id}")),
-                    None,
-                )
-                .await
-            {
-                Ok(access_token) => Some(ItipRsvpUrl(format!(
-                    "{base_url}?i={}",
-                    percent_encoding::percent_encode(access_token.as_bytes(), RFC_3986)
-                ))),
-                Err(err) => {
-                    trc::error!(err.caused_by(trc::location!()));
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        let base_url = self.core.groupware.itip_http_rsvp_url.as_ref()?;
+        let token = LinkToken::Rsvp(RsvpClaim {
+            account_id,
+            document_id,
+            attendee: attendee.to_string(),
+            expires: now() + self.core.groupware.itip_http_rsvp_expiration,
+        })
+        .encode(self.core.groupware.scheduling.link_cipher.as_ref()?)?;
+        Some(ItipRsvpUrl(format!("{base_url}#i={token}")))
     }
 
     async fn http_rsvp_handle(
         &self,
         request: RsvpRequest,
-        language: &str,
         remote_ip: IpAddr,
-    ) -> trc::Result<RsvpResponse> {
-        let rsvp = match self.decode_rsvp_token(&request.token).await {
+    ) -> trc::Result<Result<RsvpReply, RsvpError>> {
+        let rsvp = match self.decode_rsvp_token(&request.token) {
             Ok(rsvp) => rsvp,
-            Err(reason) => return Ok(RsvpResponse::error(reason, language)),
+            Err(reason) => return Ok(Err(reason)),
         };
 
         let part_stat = match request.part_stat() {
             Ok(part_stat) => part_stat,
-            Err(reason) => return Ok(RsvpResponse::error(reason, language)),
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let comment = match request.sanitized_comment() {
+            Ok(comment) => comment,
+            Err(reason) => return Ok(Err(reason)),
         };
 
         let (Some(archive), Some(content_archive)) = self
@@ -260,7 +416,7 @@ impl ItipIngest for Server {
             .await
             .caused_by(trc::location!())?
         else {
-            return Ok(RsvpResponse::error(RsvpError::EventNotFound, language));
+            return Ok(Err(RsvpError::EventNotFound));
         };
 
         let organizer_info = self
@@ -280,23 +436,30 @@ impl ItipIngest for Server {
                 .and_then(|content| rkyv_deserialize::<_, ICalendar>(&content.data.event))
                 .caused_by(trc::location!())?;
 
-            return Ok(build_rsvp_invitation(
+            let mut reply = build_rsvp_invitation(
                 &ical,
                 &rsvp.attendee,
                 organizer_info.addresses(),
                 flags & EVENT_HIDE_ATTENDEES != 0,
-                language,
-            ));
+            );
+            if let Ok(RsvpReply::Invitation(invitation)) = &mut reply {
+                invitation.brand = self
+                    .account_brand(rsvp.account_id, request.lang)
+                    .await
+                    .caused_by(trc::location!())?;
+            }
+            return Ok(reply);
         };
-        let comment = request.sanitized_comment();
 
         // Locate the attendee within the organizer's copy of the event
         let content = content_archive
             .deserialize::<CalendarEventContent>()
             .caused_by(trc::location!())?;
-        let Ok(snapshots) = itip_snapshot(&content.data.event, organizer_info.addresses(), false)
+        let Some(snapshots) = itip_snapshot(&content.data.event, organizer_info.addresses(), false)
+            .ok()
+            .filter(|snapshots| snapshots.organizer.email.is_local)
         else {
-            return Ok(RsvpResponse::error(RsvpError::NotParticipant, language));
+            return Ok(Err(RsvpError::NotParticipant));
         };
         let mut is_participant = false;
         let mut instances = Vec::with_capacity(snapshots.components.len());
@@ -316,12 +479,12 @@ impl ItipIngest for Server {
         }
 
         if !is_participant {
-            return Ok(RsvpResponse::error(RsvpError::NotParticipant, language));
+            return Ok(Err(RsvpError::NotParticipant));
         }
 
         // A response identical to the stored one is a no-op, so no reply is sent
         if instances.is_empty() {
-            return Ok(RsvpResponse::recorded(&part_stat));
+            return Ok(Ok(RsvpReply::recorded(&part_stat)));
         }
         instances.sort_unstable();
         let event = archive
@@ -338,7 +501,12 @@ impl ItipIngest for Server {
         );
         itip_add_tz(&mut reply, &content.data.event);
         let attendee_copy = self
-            .http_rsvp_attendee_copy(&rsvp, snapshots.uid, remote_ip)
+            .http_rsvp_attendee_copy(
+                &rsvp,
+                snapshots.uid,
+                &snapshots.organizer.email.email,
+                remote_ip,
+            )
             .await?;
         let changed_by = if let Some(account_id) = self
             .account_id_from_email(&rsvp.attendee, true)
@@ -372,7 +540,7 @@ impl ItipIngest for Server {
                     Details = "RSVP reply did not apply to any instance",
                 );
 
-                return Ok(RsvpResponse::error(RsvpError::ServerError, language));
+                return Ok(Err(RsvpError::ServerError));
             }
             Err(err) => {
                 trc::event!(
@@ -383,7 +551,7 @@ impl ItipIngest for Server {
                     Details = err.to_compact_string(),
                 );
 
-                return Ok(RsvpResponse::error(RsvpError::ServerError, language));
+                return Ok(Err(RsvpError::ServerError));
             }
         };
 
@@ -400,10 +568,11 @@ impl ItipIngest for Server {
                 reply,
                 changed_by,
                 false,
+                None,
             )
             .await
         {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(ItipIngestError::Message(err)) => {
                 trc::event!(
                     Calendar(trc::CalendarEvent::ItipMessageError),
@@ -413,7 +582,7 @@ impl ItipIngest for Server {
                     Details = err.to_compact_string(),
                 );
 
-                return Ok(RsvpResponse::error(RsvpError::ServerError, language));
+                return Ok(Err(RsvpError::ServerError));
             }
             Err(ItipIngestError::Internal(err)) => {
                 return Err(err.caused_by(trc::location!()));
@@ -426,7 +595,7 @@ impl ItipIngest for Server {
                 .await?;
         }
 
-        Ok(RsvpResponse::recorded(&part_stat))
+        Ok(Ok(RsvpReply::recorded(&part_stat)))
     }
 
     async fn itip_ingest_once(
@@ -436,6 +605,8 @@ impl ItipIngest for Server {
         origin: ItipOrigin,
         recipient: &str,
         itip_message: &str,
+        auto_add: ItipAutoAdd,
+        booking_policy: Option<&AutomaticBooking>,
     ) -> Result<Option<ItipMessage<ICalendar>>, ItipIngestError> {
         // Parse and validate the iTIP message
         let mut itip = ICalendar::parse(itip_message)
@@ -525,6 +696,13 @@ impl ItipIngest for Server {
         } else {
             ChangedBy::CalendarAddress(sender.into())
         };
+        let is_request = itip_method(&itip)? == &ICalendarMethod::Request;
+        let booking = booking_policy
+            .filter(|_| is_request)
+            .map(|policy| BookingRequest {
+                policy,
+                organizer_is_local: matches!(changed_by, ChangedBy::PrincipalId(_)),
+            });
 
         // Find event by UID
         let account_id = account_info.account_id();
@@ -587,10 +765,9 @@ impl ItipIngest for Server {
                             itip,
                             changed_by,
                             is_organizer_update,
+                            booking,
                         )
-                        .await?;
-
-                        Ok(None)
+                        .await
                     }
                     MergeResult::Message(itip_message) => Ok(Some(itip_message)),
                     MergeResult::None => Ok(None),
@@ -600,7 +777,9 @@ impl ItipIngest for Server {
             }
         } else {
             // Verify that auto-adding invitations is allowed
-            if !self.core.groupware.itip_auto_add
+            if auto_add == ItipAutoAdd::Policy
+                && booking.is_none()
+                && !self.core.groupware.itip_auto_add
                 && !matches!(changed_by, ChangedBy::PrincipalId(_))
                 && !self
                     .document_exists(
@@ -613,18 +792,27 @@ impl ItipIngest for Server {
                     .caused_by(trc::location!())?
             {
                 return Err(ItipIngestError::Message(ItipError::AutoAddDisabled));
-            } else if itip_method(&itip)? != &ICalendarMethod::Request {
+            } else if !is_request {
                 return Err(ItipIngestError::Message(ItipError::EventNotFound));
             }
 
             // Import the iTIP message
             let mut ical = itip.clone();
             itip_import_message(&mut ical)?;
+            let reply = match &booking {
+                Some(booking) => {
+                    self.book_resource(account_info, &mut ical, booking, None)
+                        .await?
+                }
+                None => None,
+            };
 
-            self.itip_create_event(account_info, ical, itip, changed_by, itip_message)
-                .await?;
+            if booking.as_ref().is_none_or(BookingRequest::is_authorized) {
+                self.itip_create_event(account_info, ical, itip, changed_by, itip_message)
+                    .await?;
+            }
 
-            Ok(None)
+            Ok(reply)
         }
     }
 
@@ -815,7 +1003,8 @@ impl ItipIngest for Server {
         itip: ICalendar,
         changed_by: ChangedBy,
         is_organizer_update: bool,
-    ) -> Result<(), ItipIngestError> {
+        booking: Option<BookingRequest<'_>>,
+    ) -> Result<Option<ItipMessage<ICalendar>>, ItipIngestError> {
         let event_ = archive
             .to_unarchived::<CalendarEvent>()
             .caused_by(trc::location!())?;
@@ -847,6 +1036,18 @@ impl ItipIngest for Server {
         {
             content.data.event.set_privacy(privacy);
         }
+        let reply = match &booking {
+            Some(booking) if is_organizer_update => {
+                self.book_resource(
+                    account_info,
+                    &mut content.data.event,
+                    booking,
+                    Some(document_id),
+                )
+                .await?
+            }
+            _ => None,
+        };
         let current = content.data.event.clone();
 
         // Calculate the new ical size
@@ -1002,7 +1203,7 @@ impl ItipIngest for Server {
         }
         self.commit_batch(batch).await.caused_by(trc::location!())?;
 
-        Ok(())
+        Ok(reply)
     }
 
     async fn http_rsvp_sync_attendee_copy(
@@ -1091,8 +1292,9 @@ impl ItipIngest for Server {
 
     async fn http_rsvp_attendee_copy(
         &self,
-        rsvp: &RsvpToken,
+        rsvp: &RsvpClaim,
         uid: &str,
+        organizer: &str,
         remote_ip: IpAddr,
     ) -> trc::Result<Option<RsvpTarget>> {
         if !self.core.groupware.itip_enabled {
@@ -1127,7 +1329,7 @@ impl ItipIngest for Server {
             return Ok(None);
         }
 
-        let Some(document_id) = self
+        for document_id in self
             .document_ids_matching(
                 account_id,
                 Collection::CalendarEvent,
@@ -1136,64 +1338,49 @@ impl ItipIngest for Server {
             )
             .await
             .caused_by(trc::location!())?
-            .iter()
-            .next()
-        else {
-            return Ok(None);
-        };
-
-        let (Some(archive), Some(content_archive)) = self
-            .archive_and_field(
-                account_id,
-                Collection::CalendarEvent,
-                document_id,
-                CalendarEventField::Content.field(),
-            )
-            .await
-            .caused_by(trc::location!())?
-        else {
-            return Ok(None);
-        };
-
-        Ok(Some(RsvpTarget {
-            account_id,
-            document_id,
-            archive,
-            content_archive,
-        }))
-    }
-
-    async fn decode_rsvp_token(&self, token: &str) -> Result<RsvpToken, RsvpError> {
-        if token.is_empty() {
-            return Err(RsvpError::InvalidLink);
+        {
+            let (Some(archive), Some(content_archive)) = self
+                .archive_and_field(
+                    account_id,
+                    Collection::CalendarEvent,
+                    document_id,
+                    CalendarEventField::Content.field(),
+                )
+                .await
+                .caused_by(trc::location!())?
+            else {
+                continue;
+            };
+            if content_archive
+                .unarchive::<CalendarEventContent>()
+                .caused_by(trc::location!())?
+                .is_organized_by(organizer)
+            {
+                return Ok(Some(RsvpTarget {
+                    account_id,
+                    document_id,
+                    archive,
+                    content_archive,
+                }));
+            }
         }
 
-        let token = self
-            .validate_access_token(GrantType::Rsvp.into(), token)
-            .await
-            .map_err(|err| {
-                if err.matches(trc::EventType::Auth(trc::AuthEvent::TokenExpired)) {
-                    RsvpError::Expired
-                } else {
-                    RsvpError::InvalidLink
-                }
-            })?;
+        Ok(None)
+    }
 
-        token
-            .claims
-            .as_deref()
-            .and_then(|claims| claims.rsplit_once(';'))
-            .and_then(|(attendee, document_id)| {
-                document_id
-                    .parse::<u32>()
-                    .ok()
-                    .map(|document_id| RsvpToken {
-                        account_id: token.account_id,
-                        document_id,
-                        attendee: attendee.to_string(),
-                    })
-            })
-            .ok_or(RsvpError::InvalidLink)
+    fn decode_rsvp_token(&self, token: &str) -> Result<RsvpClaim, RsvpError> {
+        let cipher = self
+            .core
+            .groupware
+            .scheduling
+            .link_cipher
+            .as_ref()
+            .ok_or(RsvpError::InvalidLink)?;
+        match LinkToken::decode(cipher, token) {
+            Some(LinkToken::Rsvp(claim)) if claim.expires >= now() => Ok(claim),
+            Some(LinkToken::Rsvp(_)) => Err(RsvpError::Expired),
+            _ => Err(RsvpError::InvalidLink),
+        }
     }
 }
 
@@ -1204,10 +1391,27 @@ pub struct RsvpTarget {
     content_archive: Archive<ArchiveBytes>,
 }
 
-pub struct RsvpToken {
-    account_id: u32,
-    document_id: u32,
-    attendee: String,
+impl ArchivedCalendarEventContent {
+    fn is_organized_by(&self, organizer: &str) -> bool {
+        let mut organizers = self
+            .data
+            .event
+            .components
+            .iter()
+            .filter(|component| component.component_type.is_scheduling_object())
+            .flat_map(|component| component.entries.iter())
+            .filter(|entry| matches!(entry.name, ArchivedICalendarProperty::Organizer))
+            .map(|entry| {
+                entry
+                    .values
+                    .first()
+                    .and_then(|value| value.as_text())
+                    .and_then(|address| Email::new(address, &[]))
+            })
+            .peekable();
+        organizers.peek().is_some()
+            && organizers.all(|address| address.is_some_and(|address| address.email == organizer))
+    }
 }
 
 fn build_rsvp_reply(
@@ -1283,15 +1487,27 @@ fn build_rsvp_reply(
     message
 }
 
+fn utc_midnight(date: &PartialDateTime) -> Option<i64> {
+    PartialDateTime {
+        hour: Some(0),
+        minute: Some(0),
+        second: Some(0),
+        tz_hour: None,
+        tz_minute: None,
+        tz_minus: false,
+        ..date.clone()
+    }
+    .to_timestamp()
+}
+
 fn build_rsvp_invitation(
     ical: &ICalendar,
     attendee: &str,
     account_emails: &[String],
     hide_attendees: bool,
-    language: &str,
-) -> RsvpResponse {
+) -> Result<RsvpReply, RsvpError> {
     let Ok(snapshots) = itip_snapshot(ical, account_emails, false) else {
-        return RsvpResponse::error(RsvpError::NotParticipant, language);
+        return Err(RsvpError::NotParticipant);
     };
     let instance = snapshots.main_instance_or_default();
     let Some(participant) = instance
@@ -1299,17 +1515,9 @@ fn build_rsvp_invitation(
         .iter()
         .find(|candidate| candidate.email.email.eq_ignore_ascii_case(attendee))
     else {
-        return RsvpResponse::error(RsvpError::NotParticipant, language);
+        return Err(RsvpError::NotParticipant);
     };
 
-    let formatter = match TextFormatter::new(language) {
-        Ok(formatter) => formatter,
-        Err(err) => {
-            trc::error!(err.caused_by(trc::location!()));
-            return RsvpResponse::error(RsvpError::ServerError, language);
-        }
-    };
-    let locale = formatter.locale;
     let mut invitation = RsvpInvitation {
         kind: if instance.comp.entries.iter().any(|entry| {
             entry.name == ICalendarProperty::Status
@@ -1323,50 +1531,81 @@ fn build_rsvp_invitation(
         } else if instance.sequence.is_some_and(|sequence| sequence > 0) {
             "update"
         } else {
-            "invite"
+            "request"
         },
-        partstat: participant
-            .part_stat
-            .map_or(ICalendarParticipationStatus::NeedsAction.as_str(), |v| {
-                v.as_str()
-            }),
-        language: locale.name,
-        dir: locale.direction,
-        labels: RsvpLabels::new(locale),
         attendee: RsvpParticipant {
             name: participant.name.map(|name| name.to_string()),
             email: participant.email.email.clone(),
-            partstat: None,
+            partstat: Some(
+                participant
+                    .part_stat
+                    .map_or(ICalendarParticipationStatus::NeedsAction.as_str(), |v| {
+                        v.as_str()
+                    }),
+            ),
             is_organizer: false,
         },
         ..Default::default()
     };
 
-    for field in instance.build_summary(None, &[]) {
-        let value = formatter.field_to_string(&field.value, DateStyle::Long);
-        if value.is_empty() {
-            continue;
-        }
-
-        match field.name {
-            ICalendarProperty::Summary => invitation.summary = Some(value),
-            ICalendarProperty::Description => invitation.description = Some(value),
-            ICalendarProperty::Location => invitation.location = Some(value),
-            ICalendarProperty::Rrule if invitation.recurrence.is_none() => {
-                invitation.recurrence = Some(value)
+    let mut end = None;
+    let mut length = None;
+    for entry in &instance.entries {
+        match (&entry.name, &entry.value) {
+            (ICalendarProperty::Summary, ItipEntryValue::Text(text)) => {
+                invitation.summary = Some(text.to_string())
             }
-            ICalendarProperty::Dtstart if invitation.when.is_none() => {
-                invitation.when = Some(value)
+            (ICalendarProperty::Description, ItipEntryValue::Text(text)) => {
+                invitation.description = Some(text.to_string())
             }
-            ICalendarProperty::Conference if invitation.conference.is_none() => {
+            (ICalendarProperty::Location, ItipEntryValue::Text(text)) => {
+                invitation.location = Some(text.to_string())
+            }
+            (ICalendarProperty::Conference, ItipEntryValue::Text(text))
+                if invitation.conference.is_none() =>
+            {
                 invitation.conference = Some(RsvpConference {
-                    url: hyperlink(&value).map(|url| url.to_string()),
-                    value,
+                    url: hyperlink(text).map(|url| url.to_string()),
+                    value: text.to_string(),
                 });
+            }
+            (ICalendarProperty::Rrule, ItipEntryValue::RRule(rrule))
+                if invitation.rrule.is_none() =>
+            {
+                invitation.rrule = Some(rrule.to_string())
+            }
+            (ICalendarProperty::Dtstart, ItipEntryValue::DateTime(start)) => {
+                invitation.all_day = !start.date.has_time();
+                if invitation.all_day {
+                    invitation.start = utc_midnight(start.date).unwrap_or(start.timestamp);
+                    invitation.time_zone = None;
+                } else {
+                    invitation.start = start.timestamp;
+                    invitation.time_zone = start.tz_id.map(|tz| tz.to_string());
+                }
+            }
+            (ICalendarProperty::Dtend, ItipEntryValue::DateTime(date)) => {
+                end = Some(if date.date.has_time() {
+                    date.timestamp
+                } else {
+                    utc_midnight(date.date).unwrap_or(date.timestamp)
+                })
+            }
+            (ICalendarProperty::Duration, ItipEntryValue::Duration(duration)) => {
+                length = Some(duration.as_seconds())
             }
             _ => {}
         }
     }
+    invitation.end = end.unwrap_or_else(|| {
+        invitation
+            .start
+            .saturating_add(length.unwrap_or(if invitation.all_day {
+                SECONDS_PER_DAY
+            } else {
+                0
+            }))
+    });
 
     // hideAttendees limits the list to the owners and the requesting participant
     let mut attendees = Vec::with_capacity(if hide_attendees {
@@ -1377,7 +1616,21 @@ fn build_rsvp_invitation(
     attendees.push(RsvpParticipant {
         name: snapshots.organizer.name.map(|name| name.to_string()),
         email: snapshots.organizer.email.email.clone(),
-        partstat: None,
+        partstat: instance
+            .attendees
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .email
+                    .email
+                    .eq_ignore_ascii_case(&snapshots.organizer.email.email)
+            })
+            .map(|candidate| {
+                candidate.part_stat.map_or(
+                    ICalendarParticipationStatus::NeedsAction.as_str(),
+                    |part_stat| part_stat.as_str(),
+                )
+            }),
         is_organizer: true,
     });
     attendees.extend(
@@ -1408,7 +1661,7 @@ fn build_rsvp_invitation(
     attendees[1..].sort_unstable_by(|a, b| a.email.cmp(&b.email));
     invitation.attendees = attendees;
 
-    RsvpResponse::Invitation(Box::new(invitation))
+    Ok(RsvpReply::Invitation(Box::new(invitation)))
 }
 
 impl ItipSendStatus {
@@ -1469,29 +1722,22 @@ pub struct RsvpRequest {
     pub partstat: Option<String>,
     #[serde(default)]
     pub comment: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum RsvpResponse {
+#[serde(untagged)]
+pub enum RsvpReply {
     Invitation(Box<RsvpInvitation>),
-    Recorded {
-        partstat: &'static str,
-    },
-    Error {
-        reason: RsvpError,
-        title: &'static str,
-        message: &'static str,
-        language: &'static str,
-        dir: &'static str,
-    },
+    Recorded { recorded: &'static str },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RsvpError {
     InvalidLink,
     InvalidPartStat,
+    CommentTooLong,
     Expired,
     EventNotFound,
     NotParticipant,
@@ -1502,38 +1748,31 @@ pub enum RsvpError {
 #[serde(rename_all = "camelCase")]
 pub struct RsvpInvitation {
     pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub conference: Option<RsvpConference>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub when: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recurrence: Option<String>,
+    pub start: i64,
+    pub end: i64,
+    pub time_zone: Option<String>,
+    pub all_day: bool,
+    pub rrule: Option<String>,
     pub attendee: RsvpParticipant,
     pub attendees: Vec<RsvpParticipant>,
-    pub partstat: &'static str,
-    pub language: &'static str,
-    pub dir: &'static str,
-    pub labels: RsvpLabels,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand: Option<LocalizedBrand>,
 }
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RsvpConference {
     pub value: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RsvpParticipant {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1542,96 +1781,10 @@ pub struct RsvpParticipant {
     pub is_organizer: bool,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RsvpLabels {
-    pub invitation: &'static str,
-    pub updated_invitation: &'static str,
-    pub cancelled: &'static str,
-    pub description: &'static str,
-    pub attendees: &'static str,
-    pub organizer: &'static str,
-    pub location: &'static str,
-    pub conference: &'static str,
-    pub when: &'static str,
-    pub you: &'static str,
-    pub yes: &'static str,
-    pub maybe: &'static str,
-    pub no: &'static str,
-    pub reply_as: &'static str,
-    pub note: &'static str,
-    pub note_hint: &'static str,
-    pub send: &'static str,
-    pub update: &'static str,
-    pub change: &'static str,
-    pub recorded: &'static str,
-    pub notified: &'static str,
-    pub accepted: &'static str,
-    pub tentative: &'static str,
-    pub declined: &'static str,
-    pub show_more: &'static str,
-    pub show_less: &'static str,
-    pub failed: &'static str,
-    pub error: &'static str,
-}
-
-impl RsvpLabels {
-    fn new(locale: &'static i18n::Locale) -> Self {
-        Self {
-            invitation: locale.calendar_invitation,
-            updated_invitation: locale.calendar_updated_invitation,
-            cancelled: locale.calendar_cancelled,
-            description: locale.calendar_description,
-            attendees: locale.calendar_attendees,
-            organizer: locale.calendar_organizer,
-            location: locale.calendar_location,
-            conference: locale.calendar_conference,
-            when: locale.calendar_when,
-            you: locale.calendar_rsvp_you,
-            yes: locale.calendar_yes,
-            maybe: locale.calendar_maybe,
-            no: locale.calendar_no,
-            reply_as: locale.calendar_rsvp_reply_as,
-            note: locale.calendar_rsvp_comment,
-            note_hint: locale.calendar_rsvp_comment_hint,
-            send: locale.calendar_rsvp_send,
-            update: locale.calendar_rsvp_update,
-            change: locale.calendar_rsvp_change,
-            recorded: locale.calendar_rsvp_recorded,
-            notified: locale.calendar_rsvp_notified,
-            accepted: locale.calendar_accepted,
-            tentative: locale.calendar_tentative,
-            declined: locale.calendar_declined,
-            show_more: locale.calendar_show_more,
-            show_less: locale.calendar_show_less,
-            failed: locale.calendar_rsvp_failed,
-            error: locale.calendar_rsvp_error,
-        }
-    }
-}
-
-impl RsvpResponse {
-    fn error(reason: RsvpError, language: &str) -> Self {
-        let locale = i18n::locale_or_default(language);
-
-        RsvpResponse::Error {
-            reason,
-            title: locale.calendar_rsvp_failed,
-            message: match reason {
-                RsvpError::InvalidLink | RsvpError::InvalidPartStat => locale.calendar_invalid_rsvp,
-                RsvpError::Expired => locale.calendar_rsvp_expired,
-                RsvpError::EventNotFound => locale.calendar_event_not_found,
-                RsvpError::NotParticipant => locale.calendar_not_participant,
-                RsvpError::ServerError => locale.calendar_rsvp_error,
-            },
-            language: locale.name,
-            dir: locale.direction,
-        }
-    }
-
+impl RsvpReply {
     fn recorded(part_stat: &ICalendarParticipationStatus) -> Self {
-        RsvpResponse::Recorded {
-            partstat: part_stat.as_str(),
+        RsvpReply::Recorded {
+            recorded: part_stat.as_str(),
         }
     }
 }
@@ -1643,8 +1796,6 @@ impl RsvpRequest {
                 "ACCEPTED" => Some(ICalendarParticipationStatus::Accepted),
                 "DECLINED" => Some(ICalendarParticipationStatus::Declined),
                 "TENTATIVE" => Some(ICalendarParticipationStatus::Tentative),
-                "COMPLETED" => Some(ICalendarParticipationStatus::Completed),
-                "IN-PROCESS" => Some(ICalendarParticipationStatus::InProcess),
                 _ => None,
             )
             .map(Some)
@@ -1653,18 +1804,22 @@ impl RsvpRequest {
         }
     }
 
-    fn sanitized_comment(&self) -> Option<String> {
-        self.comment
+    fn sanitized_comment(&self) -> Result<Option<String>, RsvpError> {
+        match self
+            .comment
             .as_deref()
             .map(|comment| comment.trim())
             .filter(|comment| !comment.is_empty())
-            .map(|comment| {
+        {
+            Some(comment) if comment.len() > MAX_RSVP_COMMENT_LEN => Err(RsvpError::CommentTooLong),
+            Some(comment) => Ok(Some(
                 comment
                     .chars()
                     .filter(|ch| !ch.is_control() || *ch == '\n')
-                    .take(MAX_RSVP_COMMENT_LEN)
-                    .collect()
-            })
+                    .collect(),
+            )),
+            None => Ok(None),
+        }
     }
 }
 

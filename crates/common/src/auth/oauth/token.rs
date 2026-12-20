@@ -6,7 +6,6 @@
 
 use super::{GrantType, crypto::SymmetricEncrypt};
 use crate::Server;
-use compact_str::CompactString;
 use encodify::base64::URL_SAFE_NO_PAD;
 use std::time::SystemTime;
 use store::{
@@ -80,9 +79,7 @@ impl Server {
                 claims: claims.map(|claims| claims.to_string()),
                 issued_at,
                 expiry: issued_at + expiry_in,
-                credential_version: credential_version
-                    .filter(|_| !matches!(grant_type, GrantType::Rsvp))
-                    .unwrap_or_default(),
+                credential_version: credential_version.unwrap_or_default(),
                 grant: None,
             },
             account_name,
@@ -170,7 +167,6 @@ impl Server {
                 .into_err()
                 .ctx(trc::Key::Reason, FAILED_TO_DECODE_TOKEN)
                 .caused_by(trc::location!())
-                .details(CompactString::from(token_))
         })?;
 
         let now = seconds_since_oauth_epoch();

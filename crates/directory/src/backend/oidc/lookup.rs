@@ -40,7 +40,7 @@ const NON_ACCESS_MARKERS: [(&str, &str); 12] = [
 
 impl OpenIdDirectory {
     pub async fn authenticate(&self, _credentials: &Credentials) -> trc::Result<Account> {
-        Err(AuthEvent::Error
+        Err(AuthEvent::Failed
             .into_err()
             .reason("Unsupported credentials type for OIDC backend"))
     }
@@ -70,6 +70,9 @@ impl OpenIdDirectory {
                 AuthEvent::Failed.into_err().reason(reason)
             }
             OidcError::TokenExpired(reason) => AuthEvent::TokenExpired.into_err().reason(reason),
+            err @ (OidcError::Network(_) | OidcError::Provider(_)) => {
+                AuthEvent::Unavailable.into_err().reason(err)
+            }
             err => AuthEvent::Error.into_err().reason(err),
         })
     }
@@ -125,7 +128,9 @@ impl OpenIdDirectory {
             self.config.allow_id_token_claims,
         )?;
         self.check_audience(&claims, ctx)?;
-        let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
+        let client_id = client_claim(&claims)?;
+        let access = self.token_access(client_id, token_scopes(&claims), ctx)?;
+        let pages_client = pages_client(access, client_id);
         let expires_at = claims.get("exp").and_then(Value::as_u64);
 
         let username = self.resolve_username(&claims);
@@ -160,6 +165,7 @@ impl OpenIdDirectory {
         Ok(ExternalToken {
             account: self.build_account(username, &claims),
             access,
+            pages_client,
             expires_at,
         })
     }
@@ -189,6 +195,7 @@ impl OpenIdDirectory {
                 Ok(ExternalToken {
                     account: self.build_account(username, &claims),
                     access,
+                    pages_client: None,
                     expires_at: None,
                 })
             }
@@ -235,14 +242,18 @@ impl OpenIdDirectory {
             .await
             .map_err(|e| OidcError::Network(format!("Introspection request failed: {e}")))?;
         let status = response.status();
-        if !status.is_success() {
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             return Err(OidcError::Provider(format!(
                 "Introspection endpoint returned HTTP {status}"
+            )));
+        } else if !status.is_success() {
+            return Err(OidcError::Config(format!(
+                "Introspection endpoint refused the request with HTTP {status}"
             )));
         }
         let bytes = read_body(response, CLAIMS_MAX_SIZE, "Introspection").await?;
         let claims = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| OidcError::Provider(format!("Introspection JSON parse error: {e}")))?;
+            .map_err(|e| OidcError::Config(format!("Introspection JSON parse error: {e}")))?;
 
         if claims.get("active").and_then(Value::as_bool) != Some(true) {
             return Err(OidcError::TokenValidation(
@@ -263,12 +274,15 @@ impl OpenIdDirectory {
         }
 
         self.check_audience(&claims, ctx)?;
-        let access = self.token_access(client_claim(&claims)?, token_scopes(&claims), ctx)?;
+        let client_id = client_claim(&claims)?;
+        let access = self.token_access(client_id, token_scopes(&claims), ctx)?;
+        let pages_client = pages_client(access, client_id);
         let username = self.resolve_username(&claims)?;
 
         Ok(ExternalToken {
             account: self.build_account(username, &claims),
             access,
+            pages_client,
             expires_at: claims.get("exp").and_then(Value::as_u64),
         })
     }
@@ -307,7 +321,9 @@ impl OpenIdDirectory {
         scopes: ExternalScopes,
         ctx: &TokenContext<'_>,
     ) -> Result<TokenAccess, OidcError> {
-        if client_id.is_some_and(|client_id| (ctx.is_first_party)(client_id)) {
+        if client_id.is_some_and(|client_id| (ctx.is_pages_client)(client_id)) {
+            Ok(TokenAccess::Identity)
+        } else if client_id.is_some_and(|client_id| (ctx.is_first_party)(client_id)) {
             Ok(TokenAccess::Unrestricted)
         } else if !scopes.is_empty() {
             Ok(TokenAccess::Scoped(scopes))
@@ -335,7 +351,10 @@ impl OpenIdDirectory {
             .map_err(|e| OidcError::Network(format!("UserInfo request failed: {e}")))?;
 
         let status = resp.status();
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        if status == StatusCode::BAD_REQUEST
+            || status == StatusCode::UNAUTHORIZED
+            || status == StatusCode::FORBIDDEN
+        {
             let reason = resp
                 .bytes_with_limit(ERROR_MAX_SIZE)
                 .await
@@ -347,16 +366,20 @@ impl OpenIdDirectory {
                 String::from_utf8_lossy(&reason)
             )));
         }
-        if !status.is_success() {
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             return Err(OidcError::Provider(format!(
                 "UserInfo returned HTTP {status}"
+            )));
+        } else if !status.is_success() {
+            return Err(OidcError::Config(format!(
+                "UserInfo endpoint refused the request with HTTP {status}"
             )));
         }
 
         let bytes = read_body(resp, CLAIMS_MAX_SIZE, "UserInfo").await?;
 
         serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| OidcError::Provider(format!("UserInfo JSON parse error: {e}")))
+            .map_err(|e| OidcError::Config(format!("UserInfo JSON parse error: {e}")))
     }
 
     fn build_account(&self, email: String, claims: &Value) -> Account {
@@ -462,6 +485,12 @@ fn has_non_access_marker(claims: &Value) -> bool {
     NON_ACCESS_MARKERS
         .iter()
         .any(|(name, value)| claim_equals(claims, name, value))
+}
+
+fn pages_client(access: TokenAccess, client_id: Option<&str>) -> Option<Box<str>> {
+    client_id
+        .filter(|_| access == TokenAccess::Identity)
+        .map(Box::from)
 }
 
 fn client_claim(claims: &Value) -> Result<Option<&str>, OidcError> {

@@ -16,7 +16,7 @@ pub mod schedule;
 use crate::schema::{
     Namespaces,
     property::{Comp, ResourceType, SupportedCollation},
-    response::{Href, List, Location, ResponseDescription, Status, SyncToken},
+    response::{EmailAddress, Href, List, Location, ResponseDescription, Status, SyncToken},
 };
 use std::fmt::{Display, Write};
 
@@ -83,6 +83,9 @@ impl Display for Namespaces {
         if self.cs {
             f.write_str(" xmlns:C=\"http://calendarserver.org/ns/\"")?;
         }
+        if self.ical {
+            f.write_str(" xmlns:E=\"http://apple.com/ns/ical/\"")?;
+        }
         Ok(())
     }
 }
@@ -92,6 +95,14 @@ impl Display for Href {
         write!(f, "<D:href>")?;
         self.0.write_escaped_to(f)?;
         write!(f, "</D:href>")
+    }
+}
+
+impl Display for EmailAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<C:email-address>")?;
+        self.0.write_escaped_to(f)?;
+        write!(f, "</C:email-address>")
     }
 }
 

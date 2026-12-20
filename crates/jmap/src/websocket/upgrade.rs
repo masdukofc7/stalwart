@@ -10,10 +10,13 @@ use compact_str::ToCompactString;
 use http_proto::*;
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
-use std::future::Future;
+use std::{future::Future, time::Instant};
 use tokio_tungstenite::WebSocketStream;
 use trc::JmapEvent;
-use tungstenite::{handshake::derive_accept_key, protocol::Role};
+use tungstenite::{
+    handshake::derive_accept_key,
+    protocol::{Role, WebSocketConfig},
+};
 
 pub trait WebSocketUpgrade: Sync + Send {
     fn upgrade_websocket_connection(
@@ -21,6 +24,7 @@ pub trait WebSocketUpgrade: Sync + Send {
         req: HttpRequest,
         access_token: AccessToken,
         epoch: RevocationEpoch,
+        token_expiry: Option<Instant>,
         session: HttpSessionData,
     ) -> impl Future<Output = trc::Result<HttpResponse>> + Send;
 }
@@ -31,6 +35,7 @@ impl WebSocketUpgrade for Server {
         req: HttpRequest,
         access_token: AccessToken,
         epoch: RevocationEpoch,
+        token_expiry: Option<Instant>,
         session: HttpSessionData,
     ) -> trc::Result<HttpResponse> {
         let headers = req.headers();
@@ -77,6 +82,7 @@ impl WebSocketUpgrade for Server {
 
         // Spawn WebSocket connection
         let jmap = self.clone();
+        let max_size = self.core.jmap.request_max_size;
         tokio::spawn(async move {
             // Upgrade connection
             let session_id = session.session_id;
@@ -86,11 +92,16 @@ impl WebSocketUpgrade for Server {
                         WebSocketStream::from_raw_socket(
                             TokioIo::new(upgraded),
                             Role::Server,
-                            None,
+                            Some(
+                                WebSocketConfig::default()
+                                    .max_message_size(Some(max_size))
+                                    .max_frame_size(Some(max_size)),
+                            ),
                         )
                         .await,
                         access_token,
                         epoch,
+                        token_expiry,
                         session,
                     )
                     .await;

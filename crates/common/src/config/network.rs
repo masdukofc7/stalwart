@@ -26,11 +26,14 @@ use registry::schema::{
         SystemSettings, TaskManager,
     },
 };
-use std::{str::FromStr, time::Duration};
-use utils::{map::vec_map::VecMap, memory::available_memory};
+use std::{str::FromStr, sync::Arc, time::Duration};
+use utils::{map::vec_map::VecMap, memory::available_memory, outbound::TrustedDestinations};
 
 const BUFFERED_MEMORY_SHARE: u64 = 4;
 const FALLBACK_BUFFERED_MEMORY: u64 = 1024 * 1024 * 1024;
+pub const CORS_ALLOW_HEADERS: &str =
+    "Authorization, Content-Type, Accept, X-Requested-With, Cache-Control";
+pub const CORS_ALLOW_METHODS: &str = "POST, GET, PATCH, PUT, DELETE, HEAD, OPTIONS";
 
 #[derive(Clone)]
 pub struct Network {
@@ -46,6 +49,7 @@ pub struct Network {
     pub has_acme_http_challenge: bool,
     pub max_buffered_memory: u64,
     pub include_secrets: bool,
+    pub tenant_trusted_destinations: Arc<TrustedDestinations>,
     pub info: NetworkInfo,
     pub resources: ResourceIdentifiers,
 }
@@ -326,6 +330,21 @@ impl Network {
             }
         }
 
+        let mut is_logo_omitted = false;
+        if let Some(logos) = &mut pacc.info.provider.logo {
+            logos.retain_mut(|logo| match Logo::media_type_from_url(&logo.url) {
+                Some(media_type) => {
+                    logo.content_type = media_type.to_string();
+                    true
+                }
+                None => false,
+            });
+            if logos.is_empty() {
+                pacc.info.provider.logo = None;
+                is_logo_omitted = true;
+            }
+        }
+
         let (prefix, suffix) = serde_json::to_string(&pacc)
             .unwrap_or_default()
             .rsplit_once(SPLIT_HERE)
@@ -346,6 +365,12 @@ impl Network {
             });
         }
         let server_name = default_hostname.to_string();
+        if is_logo_omitted {
+            bp.build_warning(
+                ObjectType::SystemSettings.singleton(),
+                "The provider logo was left out of the autoconfiguration document because its URL does not end in a known image extension (png, svg, jpg, jpeg, gif, webp, avif or ico)",
+            );
+        }
         let http = Http::parse(bp, &http_host).await;
         let resources = ResourceIdentifiers::build(&http.url_https, &system.services, &server_name);
         let mut network = Network {
@@ -372,6 +397,22 @@ impl Network {
                 )
             }),
             include_secrets: system.include_secrets,
+            // SPDX-SnippetBegin
+            // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+            // SPDX-License-Identifier: LicenseRef-SEL
+            #[cfg(feature = "enterprise")]
+            tenant_trusted_destinations: Arc::new(TrustedDestinations::parse(
+                system.tenant_trusted_destinations.iter().map(String::as_str),
+                |entry| {
+                    bp.build_warning(
+                        ObjectType::SystemSettings.singleton(),
+                        format!("Ignoring invalid tenant trusted destination {entry:?}"),
+                    )
+                },
+            )),
+            // SPDX-SnippetEnd
+            #[cfg(not(feature = "enterprise"))]
+            tenant_trusted_destinations: Arc::default(),
             info: NetworkInfo {
                 mxs: system.mail_exchangers.into_iter().collect(),
                 services: system.services,
@@ -459,15 +500,11 @@ impl Http {
             ));
             http_headers.push((
                 hyper::header::ACCESS_CONTROL_ALLOW_HEADERS,
-                hyper::header::HeaderValue::from_static(
-                    "Authorization, Content-Type, Accept, X-Requested-With",
-                ),
+                hyper::header::HeaderValue::from_static(CORS_ALLOW_HEADERS),
             ));
             http_headers.push((
                 hyper::header::ACCESS_CONTROL_ALLOW_METHODS,
-                hyper::header::HeaderValue::from_static(
-                    "POST, GET, PATCH, PUT, DELETE, HEAD, OPTIONS",
-                ),
+                hyper::header::HeaderValue::from_static(CORS_ALLOW_METHODS),
             ));
         }
 

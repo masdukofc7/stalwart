@@ -24,6 +24,7 @@ mod regex;
 pub mod runtime;
 pub mod sieve;
 
+pub use regex::RegexDialect;
 pub use runtime::{
     Action as SieveAction, Arena, Handler, Input, Mailbox, MessageSource, Recipient, Reply, Script,
     Status,
@@ -46,7 +47,10 @@ pub struct Compiler {
     pub(crate) max_includes: usize,
     pub(crate) no_capability_check: bool,
     pub(crate) disabled_capabilities: AHashSet<Capability>,
+    pub(crate) unknown_capabilities_disabled: bool,
     pub(crate) functions: AHashMap<String, (u32, u32)>,
+    pub(crate) regex_dialect: RegexDialect,
+    pub(crate) max_regex_weight: usize,
 }
 
 pub type Function = for<'x> fn(&Context<'x>, &[Variable<'x>]) -> Variable<'x>;
@@ -86,11 +90,13 @@ pub struct Runtime {
     pub(crate) vacation_use_orig_rcpt: bool,
     pub(crate) vacation_default_subject: Cow<'static, str>,
     pub(crate) vacation_subject_prefix: Cow<'static, str>,
+    pub(crate) regex_dialect: RegexDialect,
 }
 
 pub struct Context<'x> {
     pub(crate) runtime: &'x Runtime,
     pub(crate) user_address: Cow<'x, str>,
+    pub(crate) reply_address: Cow<'x, str>,
     pub(crate) user_full_name: Cow<'x, str>,
     pub(crate) current_time: i64,
 
@@ -117,6 +123,7 @@ pub struct Context<'x> {
     pub(crate) pending: Pending<'x>,
     pub(crate) error: Option<RuntimeError>,
     pub(crate) rejected: bool,
+    pub(crate) hop_limited: bool,
     pub(crate) included: Vec<Script<'x>>,
     pub(crate) vars_global: AHashMap<Cow<'x, str>, Variable<'x>>,
     pub(crate) vars_env: AHashMap<Cow<'static, str>, Variable<'x>>,
@@ -133,11 +140,12 @@ pub struct Context<'x> {
 
     pub(crate) has_changes: bool,
     pub(crate) oom: Cell<bool>,
-    pub(crate) dynamic_regexes: RefCell<AHashMap<&'x str, Option<fancy_regex::Regex>>>,
+    pub(crate) dynamic_regexes: RefCell<AHashMap<&'x str, Option<regex::CompiledRegex>>>,
     pub(crate) num_redirects: usize,
     pub(crate) num_instructions: usize,
-    pub(crate) num_scanned_bytes: usize,
+    pub(crate) num_scanned_bytes: Cell<usize>,
     pub(crate) num_out_messages: usize,
+    pub(crate) has_replied: bool,
 
     pub(crate) arena: &'x mut Arena,
 }

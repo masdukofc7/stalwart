@@ -38,6 +38,10 @@ use store::{
     write::now,
 };
 use types::id::Id;
+#[cfg(feature = "enterprise")]
+use utils::outbound::OutboundTarget;
+#[cfg(not(feature = "enterprise"))]
+use utils::outbound::{OutboundAccess, OutboundPolicy};
 
 impl Server {
     pub async fn acme_renew(&self, domain_id: Id) -> AcmeResult<Vec<Task>> {
@@ -72,7 +76,18 @@ impl Server {
         let challenge_type = acme_provider.challenge_type;
         let renew_before = acme_provider.renew_before;
         let reuse_key = acme_provider.reuse_key;
-        let request = AcmeRequestBuilder::new(acme_provider).await?;
+        // SPDX-SnippetBegin
+        // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+        // SPDX-License-Identifier: LicenseRef-SEL
+        #[cfg(feature = "enterprise")]
+        let access = self.core.network.tenant_trusted_destinations.tenant_access(
+            acme_provider.member_tenant_id.is_some(),
+            OutboundTarget::Url(&acme_provider.directory),
+        );
+        // SPDX-SnippetEnd
+        #[cfg(not(feature = "enterprise"))]
+        let access = OutboundAccess::Policy(OutboundPolicy::Trusted);
+        let request = AcmeRequestBuilder::new(acme_provider, access).await?;
         if let ObjectInner::AcmeProvider(stored) = &provider_object.inner {
             let meta = &request.directory.meta;
             if stored.account_hash_prefix != meta.account_hash_prefix
@@ -166,7 +181,10 @@ impl Server {
             ));
         }
         let reuse_key_pem = if reuse_key {
-            match self.acme_certificate_by_domains(&domains).await? {
+            match self
+                .acme_certificate_by_domains(&domains, now() as i64)
+                .await?
+            {
                 Some(certificate) => certificate
                     .private_key
                     .secret()
@@ -306,6 +324,7 @@ impl Server {
     async fn acme_certificate_by_domains(
         &self,
         domains: &[String],
+        now: i64,
     ) -> AcmeResult<Option<Certificate>> {
         let mut wanted = domains.iter().collect::<Vec<_>>();
         wanted.sort();
@@ -321,6 +340,7 @@ impl Server {
             )
             .await?;
 
+        let mut expired = None;
         for id in candidate_ids {
             let Some(certificate) = self.registry().object::<Certificate>(id).await? else {
                 continue;
@@ -330,12 +350,18 @@ impl Server {
                 .iter()
                 .collect::<Vec<_>>();
             sans.sort();
-            if sans == wanted {
+            if sans != wanted {
+                continue;
+            }
+            if certificate.not_valid_after.timestamp() > now {
                 return Ok(Some(certificate));
+            }
+            if expired.is_none() && !matches!(certificate.certificate, PublicText::File(_)) {
+                expired = Some(certificate);
             }
         }
 
-        Ok(None)
+        Ok(expired)
     }
 
     async fn acme_certificate_renewal_due(
@@ -345,7 +371,7 @@ impl Server {
         now: u64,
     ) -> AcmeResult<Option<u64>> {
         let now = now as i64;
-        let Some(certificate) = self.acme_certificate_by_domains(domains).await? else {
+        let Some(certificate) = self.acme_certificate_by_domains(domains, now).await? else {
             return Ok(None);
         };
 

@@ -21,35 +21,21 @@ use registry::{
     },
     types::map::Map,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 use types::id::Id;
-use utils::outbound::{OutboundError, OutboundPolicy};
+use utils::outbound::{
+    OutboundAccess, OutboundError, OutboundPolicy, OutboundTarget, TrustedDestinations,
+};
 
 const MAX_HOSTNAME_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
 
-#[cfg_attr(not(feature = "enterprise"), allow(unused_variables))]
 pub(crate) async fn validate_domain(
     set: &RegistrySetResponse<'_>,
     domain: &mut Domain,
     old_domain: Option<&Domain>,
-    outbound_policy: OutboundPolicy,
     tasks: &mut Vec<Task>,
 ) -> ValidationResult {
-    // SPDX-SnippetBegin
-    // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
-    // SPDX-License-Identifier: LicenseRef-SEL
-    #[cfg(feature = "enterprise")]
-    if let Some(logo) = &domain.logo
-        && old_domain.is_none_or(|old| old.logo.as_ref() != Some(logo))
-        && let Err(err) = common::enterprise::logo::LogoSource::parse(logo, outbound_policy)
-    {
-        return Ok(Err(SetError::invalid_properties()
-            .with_property(Property::Logo)
-            .with_description(err.as_str())));
-    }
-    // SPDX-SnippetEnd
-
     let response = ObjectResponse::default();
 
     // Validate DKIM selector template
@@ -159,10 +145,38 @@ pub(crate) async fn validate_domain(
         }));
         on_success_renew_certificate
     } else {
+        let mut update_records = Vec::new();
         if will_schedule_dkim {
+            update_records.push(DnsRecordType::Dkim);
+        }
+        if domain.dns_management.publishes(DnsRecordType::Dkim2Policy)
+            && old_domain.is_some_and(|old| {
+                old.dns_management.allows_subdomain_signing()
+                    != domain.dns_management.allows_subdomain_signing()
+                    || !old.dns_management.publishes(DnsRecordType::Dkim2Policy)
+            })
+        {
+            update_records.push(DnsRecordType::Dkim2Policy);
+        }
+        if let DnsManagement::Automatic(new) = &domain.dns_management
+            && let Some(previous) = old_domain
+            && let DnsManagement::Automatic(old) = &previous.dns_management
+        {
+            let target_changed = new.dns_server_id != old.dns_server_id
+                || new.origin.as_deref().unwrap_or(&domain.name)
+                    != old.origin.as_deref().unwrap_or(&previous.name);
+            for &record in new.publish_records.iter() {
+                if (target_changed || !old.publish_records.contains(&record))
+                    && !update_records.contains(&record)
+                {
+                    update_records.push(record);
+                }
+            }
+        }
+        if !update_records.is_empty() {
             tasks.push(Task::DnsManagement(TaskDnsManagement {
                 domain_id: Id::default(),
-                update_records: Map::new(vec![DnsRecordType::Dkim]),
+                update_records: Map::new(update_records),
                 on_success_renew_certificate: false,
                 status: TaskStatus::now(),
             }));
@@ -267,7 +281,11 @@ pub(crate) async fn validate_dns_server(
 ) -> ValidationResult {
     if outbound_policy == OutboundPolicy::PublicOnly
         && old_dns.is_none_or(|old_dns| old_dns != dns)
-        && let Err((property, err)) = validate_dns_server_destination(dns).await
+        && let Err((property, err)) = validate_dns_server_destination(
+            dns,
+            &set.server.core.network.tenant_trusted_destinations,
+        )
+        .await
     {
         return Ok(Err(SetError::invalid_properties()
             .with_property(property)
@@ -286,48 +304,56 @@ pub(crate) async fn validate_dns_server(
     Ok(Ok(response))
 }
 
-async fn validate_dns_server_destination(dns: &DnsServer) -> Result<(), (Property, OutboundError)> {
-    let policy = OutboundPolicy::PublicOnly;
-    let check_url = |url: &str| {
-        policy
+fn host_url(host: &str) -> Cow<'_, str> {
+    if host.contains("://") {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(format!("https://{host}"))
+    }
+}
+
+async fn validate_dns_server_destination(
+    dns: &DnsServer,
+    trusted: &Arc<TrustedDestinations>,
+) -> Result<(), (Property, OutboundError)> {
+    let access = OutboundAccess::Listed(trusted.clone());
+    let check_url = |url: &str, property: Property| {
+        access
             .parse_url(url)
             .map(|_| ())
-            .map_err(|err| (Property::Url, err))
-    };
-    let check_host = |host: &str| {
-        if host.contains("://") {
-            policy.parse_url(host)
-        } else {
-            policy.parse_url(&format!("https://{host}"))
-        }
-        .map(|_| ())
-        .map_err(|err| (Property::Host, err))
+            .map_err(|err| (property, err))
     };
 
     match dns {
-        DnsServer::Tsig(server) => policy
+        DnsServer::Tsig(server) => access
             .check_ip(server.host.into_inner())
             .map_err(|err| (Property::Host, err)),
-        DnsServer::BluecatV2(server) => check_url(&server.url),
-        DnsServer::Cpanel(server) => check_url(&server.url),
-        DnsServer::Plesk(server) => check_url(&server.url),
+        DnsServer::BluecatV2(server) => check_url(&server.url, Property::Url),
+        DnsServer::Cpanel(server) => check_url(&server.url, Property::Url),
+        DnsServer::Plesk(server) => check_url(&server.url, Property::Url),
         DnsServer::PowerDns(server) => server
             .url
             .as_deref()
             .ok_or((Property::Url, OutboundError::MissingHost))
-            .and_then(check_url),
-        DnsServer::UltraDns(server) => server.url.as_deref().map_or(Ok(()), check_url),
-        DnsServer::EdgeDns(server) => check_host(&server.host),
-        DnsServer::Infoblox(server) => check_host(&server.host),
+            .and_then(|url| check_url(url, Property::Url)),
+        DnsServer::UltraDns(server) => server
+            .url
+            .as_deref()
+            .map_or(Ok(()), |url| check_url(url, Property::Url)),
+        DnsServer::EdgeDns(server) => check_url(&host_url(&server.host), Property::Host),
+        DnsServer::Infoblox(server) => check_url(&host_url(&server.host), Property::Host),
         DnsServer::Volcengine(server) => {
-            if server
-                .scheme
+            let url = server.host.as_deref().map(host_url);
+            let is_listed = url
                 .as_deref()
-                .is_some_and(|scheme| !scheme.eq_ignore_ascii_case("https"))
-            {
+                .is_some_and(|url| trusted.contains(OutboundTarget::Url(url)));
+            if server.scheme.as_deref().is_some_and(|scheme| {
+                !scheme.eq_ignore_ascii_case("https")
+                    && !(is_listed && scheme.eq_ignore_ascii_case("http"))
+            }) {
                 Err((Property::Scheme, OutboundError::InsecureScheme))
             } else {
-                server.host.as_deref().map_or(Ok(()), check_host)
+                url.map_or(Ok(()), |url| check_url(&url, Property::Host))
             }
         }
         DnsServer::GoogleCloudDns(server) => {
@@ -338,10 +364,7 @@ async fn validate_dns_server_destination(dns: &DnsServer) -> Result<(), (Propert
                 .ok()
                 .and_then(|account| account.token_uri)
                 .map_or(Ok(()), |token_uri| {
-                    policy
-                        .parse_url(&token_uri)
-                        .map(|_| ())
-                        .map_err(|err| (Property::ServiceAccountJson, err))
+                    check_url(&token_uri, Property::ServiceAccountJson)
                 })
         }
         _ => Ok(()),

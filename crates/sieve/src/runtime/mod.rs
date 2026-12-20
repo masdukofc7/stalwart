@@ -23,7 +23,7 @@ pub use handler::{
 pub use variable::Variable;
 
 use crate::{
-    ExternalId, Function, FunctionMap, Metadata, Runtime, Sieve,
+    ExternalId, Function, FunctionMap, Metadata, RegexDialect, Runtime, Sieve,
     bytecode::Corrupt,
     compiler::{
         Number,
@@ -197,7 +197,34 @@ impl Runtime {
             default_duplicate_expiry: 7 * 86400,
             local_hostname: "localhost".into(),
             functions: Vec::new(),
+            regex_dialect: RegexDialect::Extended,
         }
+    }
+
+    pub fn cpu_limit(&self) -> usize {
+        self.cpu_limit
+    }
+
+    pub fn can_edit_header(&self, name: &str) -> bool {
+        self.allowed_capabilities.contains(&Capability::EditHeader)
+            && HeaderName::parse(name).is_some_and(|name| !self.protected_headers.contains(&name))
+    }
+
+    pub fn max_redirects(&self) -> usize {
+        self.max_redirects
+    }
+
+    pub fn max_out_messages(&self) -> usize {
+        self.max_out_messages
+    }
+
+    pub fn set_regex_dialect(&mut self, dialect: RegexDialect) {
+        self.regex_dialect = dialect;
+    }
+
+    pub fn with_regex_dialect(mut self, dialect: RegexDialect) -> Self {
+        self.regex_dialect = dialect;
+        self
     }
 
     pub fn set_cpu_limit(&mut self, size: usize) {

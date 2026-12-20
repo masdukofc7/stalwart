@@ -106,10 +106,10 @@ pub enum SetErrorType {
     CannotUnsend,
     #[serde(rename = "alreadyExists")]
     AlreadyExists,
-    #[serde(rename = "invalidScript")]
-    InvalidScript,
-    #[serde(rename = "scriptIsActive")]
-    ScriptIsActive,
+    #[serde(rename = "invalidSieve")]
+    InvalidSieve,
+    #[serde(rename = "sieveIsActive")]
+    SieveIsActive,
     #[serde(rename = "addressBookHasContents")]
     AddressBookHasContents,
     #[serde(rename = "nodeHasChildren")]
@@ -118,6 +118,8 @@ pub enum SetErrorType {
     CalendarHasEvent,
     #[serde(rename = "noSupportedScheduleMethods")]
     NoSupportedScheduleMethods,
+    #[serde(rename = "mdnAlreadySent")]
+    MdnAlreadySent,
     // Stalwart registry errors
     #[serde(rename = "objectIsLinked")]
     ObjectIsLinked,
@@ -127,6 +129,25 @@ pub enum SetErrorType {
     PrimaryKeyViolation,
     #[serde(rename = "validationFailed")]
     ValidationFailed,
+    // Stalwart scheduling errors
+    #[serde(rename = "invitationLimit")]
+    InvitationLimit,
+    #[serde(rename = "pollNotOpen")]
+    PollNotOpen,
+    #[serde(rename = "pollReminderTooSoon")]
+    PollReminderTooSoon,
+    #[serde(rename = "pollAllAnswered")]
+    PollAllAnswered,
+    #[serde(rename = "pollMailDisabled")]
+    PollMailDisabled,
+    #[serde(rename = "pollFinalizing")]
+    PollFinalizing,
+    #[serde(rename = "pollOutcomeChanged")]
+    PollOutcomeChanged,
+    #[serde(rename = "pollDeadlinePassed")]
+    PollDeadlinePassed,
+    #[serde(rename = "pollChoicePassed")]
+    PollChoicePassed,
 }
 
 impl SetErrorType {
@@ -155,16 +176,26 @@ impl SetErrorType {
             SetErrorType::ForbiddenToSend => "forbiddenToSend",
             SetErrorType::CannotUnsend => "cannotUnsend",
             SetErrorType::AlreadyExists => "alreadyExists",
-            SetErrorType::InvalidScript => "invalidScript",
-            SetErrorType::ScriptIsActive => "scriptIsActive",
+            SetErrorType::InvalidSieve => "invalidSieve",
+            SetErrorType::SieveIsActive => "sieveIsActive",
             SetErrorType::AddressBookHasContents => "addressBookHasContents",
             SetErrorType::NodeHasChildren => "nodeHasChildren",
             SetErrorType::CalendarHasEvent => "calendarHasEvent",
             SetErrorType::NoSupportedScheduleMethods => "noSupportedScheduleMethods",
+            SetErrorType::MdnAlreadySent => "mdnAlreadySent",
             SetErrorType::ObjectIsLinked => "objectIsLinked",
             SetErrorType::InvalidForeignKey => "invalidForeignKey",
             SetErrorType::PrimaryKeyViolation => "primaryKeyViolation",
             SetErrorType::ValidationFailed => "validationFailed",
+            SetErrorType::InvitationLimit => "invitationLimit",
+            SetErrorType::PollNotOpen => "pollNotOpen",
+            SetErrorType::PollReminderTooSoon => "pollReminderTooSoon",
+            SetErrorType::PollAllAnswered => "pollAllAnswered",
+            SetErrorType::PollMailDisabled => "pollMailDisabled",
+            SetErrorType::PollFinalizing => "pollFinalizing",
+            SetErrorType::PollOutcomeChanged => "pollOutcomeChanged",
+            SetErrorType::PollDeadlinePassed => "pollDeadlinePassed",
+            SetErrorType::PollChoicePassed => "pollChoicePassed",
         }
     }
 }

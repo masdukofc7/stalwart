@@ -6,6 +6,7 @@
 
 use crate::scheduling::{
     Attendee, InstanceId, ItipError, ItipMessage, ItipSnapshot, ItipSnapshots, RecurrenceId,
+    busy_status::{adopt_if_accepted, cdo_status_names, new_instance_entries},
     organizer::organizer_request_full,
     recipient::{RecipientPolicy, itip_messages_per_recipient, series::Series},
 };
@@ -157,14 +158,27 @@ pub fn itip_process_message(
                                 changed_entries.insert(ICalendarProperty::Dtstamp);
                             }
                             changed_entries.insert(ICalendarProperty::Sequence);
+                            changed_entries
+                                .extend(cdo_status_names(itip_component, snapshot.comp).cloned());
+                            if !itip_component
+                                .entries
+                                .iter()
+                                .filter(|entry| entry.name == ICalendarProperty::StyledDescription)
+                                .eq(snapshot.comp.entries.iter().filter(|entry| {
+                                    entry.name == ICalendarProperty::StyledDescription
+                                }))
+                            {
+                                changed_entries.insert(ICalendarProperty::StyledDescription);
+                            }
 
                             if !changed_entries.is_empty() {
-                                let entries = itip_component
+                                let mut entries = itip_component
                                     .entries
                                     .iter()
                                     .filter(|entry| changed_entries.contains(&entry.name))
                                     .cloned()
                                     .collect();
+                                adopt_if_accepted(itip_snapshot, &mut entries);
                                 merge_actions.push(MergeAction::RemoveEntries {
                                     component_id: snapshot.comp_id,
                                     entries: changed_entries,
@@ -182,14 +196,7 @@ pub fn itip_process_message(
                         merge_actions.push(MergeAction::AddComponent {
                             components: vec![ICalendarComponent {
                                 component_type: itip_component.component_type.clone(),
-                                entries: itip_component
-                                    .entries
-                                    .iter()
-                                    .filter(|entry| {
-                                        !matches!(entry.name, ICalendarProperty::Other(_))
-                                    })
-                                    .cloned()
-                                    .collect(),
+                                entries: new_instance_entries(itip_snapshot),
                                 component_ids: vec![],
                             }],
                         });
@@ -216,14 +223,7 @@ pub fn itip_process_message(
                         merge_actions.push(MergeAction::AddComponent {
                             components: vec![ICalendarComponent {
                                 component_type: itip_component.component_type.clone(),
-                                entries: itip_component
-                                    .entries
-                                    .iter()
-                                    .filter(|entry| {
-                                        !matches!(entry.name, ICalendarProperty::Other(_))
-                                    })
-                                    .cloned()
-                                    .collect(),
+                                entries: new_instance_entries(itip_snapshot),
                                 component_ids: vec![],
                             }],
                         });
@@ -232,6 +232,7 @@ pub fn itip_process_message(
             }
             ICalendarMethod::Cancel => {
                 let mut cancel_all_instances = false;
+                let mut series = None;
                 for (instance_id, itip_snapshot) in &itip_snapshots.components {
                     if let Some(snapshot) = snapshots.components.get(instance_id) {
                         if itip_snapshot.sequence.unwrap_or_default()
@@ -278,6 +279,22 @@ pub fn itip_process_message(
                         } else {
                             return Err(ItipError::OutOfSequence);
                         }
+                    } else if let InstanceId::Recurrence(recurrence_id) = instance_id
+                        && let Some(source) = snapshots.occurrence_source(recurrence_id)
+                        && let Some(components) = cancelled_occurrence(
+                            series.get_or_insert_with(|| {
+                                Series::new(
+                                    ical,
+                                    snapshots.main_instance().map(|main| main.comp),
+                                    policy.max_instances,
+                                )
+                            }),
+                            source,
+                            itip_snapshot,
+                            recurrence_id,
+                        )
+                    {
+                        merge_actions.push(MergeAction::AddComponent { components });
                     } else {
                         let itip_component = itip_snapshot.comp;
                         merge_actions.push(MergeAction::AddComponent {
@@ -514,6 +531,51 @@ fn handle_reply(
     }
 
     Ok(())
+}
+
+fn cancelled_occurrence(
+    series: &Series<'_>,
+    source: &ItipSnapshot<'_>,
+    itip_snapshot: &ItipSnapshot<'_>,
+    recurrence_id: &RecurrenceId,
+) -> Option<Vec<ICalendarComponent>> {
+    if !series.has_occurrence(recurrence_id.date) {
+        return None;
+    }
+    let recurrence_entry = itip_snapshot
+        .comp
+        .entries
+        .get(usize::from(recurrence_id.entry_id))?;
+    let occurrence = ICalendarComponent {
+        component_type: source.comp.component_type.clone(),
+        entries: source
+            .comp
+            .entries
+            .iter()
+            .filter(|entry| {
+                !matches!(
+                    entry.name,
+                    ICalendarProperty::Status
+                        | ICalendarProperty::Sequence
+                        | ICalendarProperty::Dtstamp
+                )
+            })
+            .chain(itip_snapshot.comp.entries.iter().filter(|entry| {
+                matches!(
+                    entry.name,
+                    ICalendarProperty::Sequence | ICalendarProperty::Dtstamp
+                )
+            }))
+            .cloned()
+            .chain([ICalendarEntry {
+                name: ICalendarProperty::Status,
+                params: vec![],
+                values: [ICalendarValue::Status(ICalendarStatus::Cancelled)].into(),
+            }])
+            .collect(),
+        component_ids: Vec::new(),
+    };
+    series.occurrence(occurrence, recurrence_entry, recurrence_id.date)
 }
 
 impl EntryChange {
@@ -800,29 +862,22 @@ fn merge_timezones(ical: &mut ICalendar, itip: &ICalendar) {
         })
         .unwrap_or(root.component_ids.len());
 
-    for tz in itip.timezones() {
-        let Some(tz_id) = timezone_id(tz) else {
-            continue;
-        };
+    let mut defined: AHashSet<&str> = ical.timezones().filter_map(timezone_id).collect();
+    let referenced: AHashSet<&str> = ical
+        .components
+        .iter()
+        .filter(|component| component.component_type != ICalendarComponentType::VTimezone)
+        .flat_map(|component| &component.entries)
+        .filter_map(|entry| entry.tz_id())
+        .collect();
+    let missing: Vec<&ICalendarComponent> = itip
+        .timezones()
+        .filter(|tz| {
+            timezone_id(tz).is_some_and(|tz_id| referenced.contains(tz_id) && defined.insert(tz_id))
+        })
+        .collect();
 
-        let mut is_referenced = false;
-        for component in &ical.components {
-            if component.component_type == ICalendarComponentType::VTimezone {
-                if timezone_id(component) == Some(tz_id) {
-                    is_referenced = false;
-                    break;
-                }
-            } else if !is_referenced {
-                is_referenced = component
-                    .entries
-                    .iter()
-                    .any(|entry| entry.tz_id() == Some(tz_id));
-            }
-        }
-        if !is_referenced {
-            continue;
-        }
-
+    for tz in missing {
         let tz_component_id = ical.components.len() as u32;
         ical.components.reserve(tz.component_ids.len() + 1);
         ical.components.push(ICalendarComponent {

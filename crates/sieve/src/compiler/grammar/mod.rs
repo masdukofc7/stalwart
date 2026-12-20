@@ -8,6 +8,7 @@ use mail_parser::HeaderName;
 use std::fmt::Display;
 
 use self::{expr::Expression, instruction::CompilerState};
+use crate::regex::{CompiledRegex, RegexError};
 
 use super::{
     CompileError, ErrorType, Glob, RawValue, Regex, Value,
@@ -99,7 +100,7 @@ pub enum AddressPart {
     derive(serde::Serialize, serde::Deserialize)
 )]
 #[repr(u8)]
-pub(crate) enum MatchType {
+pub enum MatchType {
     Is = 0,
     Contains = 1,
     Matches(u64) = 2,
@@ -115,7 +116,7 @@ pub(crate) enum MatchType {
     derive(serde::Serialize, serde::Deserialize)
 )]
 #[repr(u8)]
-pub(crate) enum RelationalMatch {
+pub enum RelationalMatch {
     Gt = 0,
     Ge = 1,
     Lt = 2,
@@ -436,6 +437,14 @@ impl CompilerState<'_> {
             || (capability != &Capability::Ihave && self.compiler.no_capability_check)
     }
 
+    pub(crate) fn validate_flag_variable_name(
+        &mut self,
+        line_num: usize,
+        line_pos: usize,
+    ) -> Result<(), CompileError> {
+        self.validate_argument(0, Capability::Variables.into(), line_num, line_pos)
+    }
+
     #[inline(always)]
     pub(crate) fn reset_param_check(&mut self) {
         self.param_check.fill(false);
@@ -500,21 +509,17 @@ impl CompilerState<'_> {
         self.header_name(header).ok()
     }
 
-    pub(crate) fn resolve_header_names(&mut self, headers: Vec<RawValue>) -> (Vec<Value>, bool) {
-        let mut all_valid = true;
-        let mut values = Vec::with_capacity(headers.len());
-
-        for header in headers {
-            match self.header_name(header) {
-                Ok(value) => values.push(value),
-                Err(value) => {
-                    all_valid = false;
-                    values.push(value);
-                }
-            }
+    pub(crate) fn resolve_test_header_name(&mut self, header: RawValue) -> Value {
+        match self.header_name(header) {
+            Ok(value) | Err(value) => value,
         }
+    }
 
-        (values, all_valid)
+    pub(crate) fn resolve_header_names(&mut self, headers: Vec<RawValue>) -> Vec<Value> {
+        headers
+            .into_iter()
+            .map(|header| self.resolve_test_header_name(header))
+            .collect()
     }
 
     pub(crate) fn validate_match(
@@ -534,8 +539,18 @@ impl CompilerState<'_> {
                             continue;
                         }
                     };
-                    match crate::regex::build(&expr) {
-                        Ok(_) => keys.push(Value::Regex(Regex::new(expr))),
+                    match CompiledRegex::build(&expr, self.compiler.regex_dialect).and_then(
+                        |compiled| {
+                            self.regex_weight =
+                                self.regex_weight.saturating_add(compiled.cost.compile);
+                            if self.regex_weight <= self.compiler.max_regex_weight {
+                                Ok(())
+                            } else {
+                                Err(RegexError::TooComplex)
+                            }
+                        },
+                    ) {
+                        Ok(()) => keys.push(Value::Regex(Regex::new(expr))),
                         Err(err) => {
                             return Err(self
                                 .tokens
@@ -585,6 +600,13 @@ impl AddressPart {
 }
 
 impl Capability {
+    pub(crate) fn is_unknown(&self) -> bool {
+        matches!(
+            self,
+            Capability::Other(_) | Capability::Comparator(Comparator::Other(_))
+        )
+    }
+
     pub(crate) fn id(&self) -> u8 {
         match self {
             Capability::Envelope => 0,

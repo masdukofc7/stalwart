@@ -8,8 +8,8 @@ use super::{
     DeviceAuthResponse, ErrorType, FormData, MAX_POST_LEN, OAuthCode, PkceCodeChallenge,
     TokenResponse,
     authorize::{
-        Authorization, AuthorizationError, granted_scope, is_resource_path, issuer,
-        resource_origin, scope_labels, validate_authorization,
+        Authorization, AuthorizationError, InvalidReason, granted_scope, is_resource_path, issuer,
+        resource_origin, scope_codes, validate_authorization,
     },
     logout::END_SESSION_PATH,
     request_origin,
@@ -27,6 +27,7 @@ use common::{
         oauth::{
             DEVICE_CODE_LEN, USER_CODE_ALPHABET, USER_CODE_LEN,
             client::{RequestOrigin, ResolveContext, ResolveMode, ResolvedClient},
+            is_issued_code,
             scope::OAuthScopes,
             supported_scopes,
         },
@@ -192,7 +193,9 @@ pub enum LoginResponse {
     },
     Invalid {
         error: ErrorType,
-        description: Cow<'static, str>,
+        reason: InvalidReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Cow<'static, str>>,
     },
     Verified,
     Denied,
@@ -230,7 +233,9 @@ pub enum ClientInfoResponse {
     Error {
         error: ErrorType,
         #[serde(skip_serializing_if = "Option::is_none")]
-        description: Option<&'static str>,
+        reason: Option<InvalidReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'static str>,
         redirect: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         location: Option<String>,
@@ -280,7 +285,8 @@ impl OAuthApiHandler for Server {
         body: Vec<u8>,
     ) -> trc::Result<HttpResponse> {
         let request = serde_json::from_slice::<LoginRequest>(&body).map_err(|err| {
-            trc::EventType::Resource(trc::ResourceEvent::BadParameters).from_json_error(err)
+            trc::EventType::Resource(trc::ResourceEvent::BadParameters)
+                .from_json_error_redacted(err)
         })?;
 
         let response = match request {
@@ -394,7 +400,8 @@ impl OAuthApiHandler for Server {
                 .map(ClientInfoResponse::Client)
                 .unwrap_or_else(|| ClientInfoResponse::Error {
                     error: ErrorType::InvalidGrant,
-                    description: Some("The device code is invalid or has expired."),
+                    reason: None,
+                    detail: None,
                     redirect: false,
                     location: None,
                 })
@@ -415,26 +422,33 @@ impl OAuthApiHandler for Server {
                 Ok(authorization) => {
                     let client = &authorization.client;
                     ClientInfoResponse::Client(ClientInfo {
-                        name: client.display_name().map(str::to_string),
+                        name: match client {
+                            ResolvedClient::Pages(_) => None,
+                            client => client.display_name().map(str::to_string),
+                        },
                         logo: client.display_logo().map(str::to_string),
                         client_host: client.client_host().map(str::to_string),
                         redirect_host: authorization.redirect_host(),
-                        scopes: authorization.scope_labels(),
+                        scopes: authorization.scope_codes(),
                         verified: client.is_verified(),
                         consent_required: client.requires_consent(),
                     })
                 }
-                Err(AuthorizationError::Invalid { error, description }) => {
-                    ClientInfoResponse::Error {
-                        error,
-                        description: Some(description),
-                        redirect: false,
-                        location: None,
-                    }
-                }
+                Err(AuthorizationError::Invalid {
+                    error,
+                    reason,
+                    detail,
+                }) => ClientInfoResponse::Error {
+                    error,
+                    reason: Some(reason),
+                    detail,
+                    redirect: false,
+                    location: None,
+                },
                 Err(AuthorizationError::Redirect { location }) => ClientInfoResponse::Error {
                     error: ErrorType::InvalidRequest,
-                    description: None,
+                    reason: None,
+                    detail: None,
                     redirect: true,
                     location: Some(location),
                 },
@@ -462,13 +476,14 @@ impl OAuthApiHandler for Server {
                 credentials.used_basic,
             ));
         };
+        let origin = request_origin(req, session);
         let client = match self
             .resolve_token_client(
                 &client_id,
                 &credentials,
                 &ResolveContext {
                     mode: ResolveMode::Token,
-                    origin: Some(request_origin(req, session)),
+                    origin: Some(origin),
                     remote_ip: session.remote_ip,
                 },
                 OAuthGrantType::DeviceCode,
@@ -544,7 +559,15 @@ impl OAuthApiHandler for Server {
             .await?;
 
         // Build response
-        let base_url = &self.core.network.http.url_https;
+        let setup_origin =
+            if self.registry().is_bootstrap_mode() || self.registry().is_recovery_mode() {
+                resource_origin(self, origin)
+            } else {
+                None
+            };
+        let base_url = setup_origin
+            .as_deref()
+            .unwrap_or(&self.core.network.http.url_https);
         Ok(JsonResponse::new(DeviceAuthResponse {
             verification_uri: format!("{base_url}/device"),
             verification_uri_complete: format!("{base_url}/device/?code={user_code}"),
@@ -652,7 +675,7 @@ async fn device_client_info(
             logo: client.display_logo().map(str::to_string),
             client_host: None,
             redirect_host: None,
-            scopes: scope_labels(&client, oauth.scope.as_ref().map(|scope| scope.as_str())),
+            scopes: scope_codes(&client, oauth.scope.as_ref().map(|scope| scope.as_str())),
             verified: client.is_verified(),
             consent_required: true,
         })),
@@ -851,9 +874,14 @@ impl ConsentHandler for Server {
         .await
         .map(|result| {
             result.map_err(|err| match err {
-                AuthorizationError::Invalid { error, description } => LoginResponse::Invalid {
+                AuthorizationError::Invalid {
                     error,
-                    description: description.into(),
+                    reason,
+                    detail,
+                } => LoginResponse::Invalid {
+                    error,
+                    reason,
+                    detail: detail.map(Cow::Borrowed),
                 },
                 AuthorizationError::Redirect { location } => LoginResponse::Redirect { location },
             })
@@ -980,8 +1008,8 @@ impl ConsentHandler for Server {
         else {
             return Ok(LoginResponse::Invalid {
                 error: ErrorType::InvalidRequest,
-                description: "The sign-in has expired. Please start again from the application."
-                    .into(),
+                reason: InvalidReason::SignInExpired,
+                detail: None,
             });
         };
         let issuer = issuer(self, origin);
@@ -1008,7 +1036,7 @@ impl ConsentHandler for Server {
         token: &str,
         query: &str,
     ) -> trc::Result<Option<(u32, u64)>> {
-        if token.len() != DEVICE_CODE_LEN || !token.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
+        if !is_issued_code(token) {
             return Ok(None);
         }
         let key = KeyValue::<()>::build_key(KV_OAUTH, token.as_bytes());

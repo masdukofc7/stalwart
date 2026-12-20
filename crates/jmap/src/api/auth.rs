@@ -18,10 +18,19 @@ use registry::schema::{
     enums::Permission,
     prelude::{OBJ_NO_CREATE, OBJ_NO_DESTROY, OBJ_NO_UPDATE, ObjectType},
 };
+use scheduling::registry::{
+    RegistryMethod, admits_calendar_delegate, defers_to_object_access, may_manage_bookings,
+};
 use types::{collection::Collection, id::Id};
 
 pub trait JmapAuthorization {
     fn assert_is_member(&self, account_id: Id) -> trc::Result<&Self>;
+    fn assert_registry_access(
+        &self,
+        account_id: Id,
+        object_type: ObjectType,
+        method: RegistryMethod,
+    ) -> trc::Result<&Self>;
     fn assert_has_jmap_permission(
         &self,
         request: &RequestMethod,
@@ -40,6 +49,24 @@ impl JmapAuthorization for AccessToken {
     fn assert_is_member(&self, account_id: Id) -> trc::Result<&Self> {
         let document_id = account_id.document_id();
         if self.is_member(document_id) {
+            Ok(self)
+        } else {
+            Err(account_error(self, document_id))
+        }
+    }
+
+    fn assert_registry_access(
+        &self,
+        account_id: Id,
+        object_type: ObjectType,
+        method: RegistryMethod,
+    ) -> trc::Result<&Self> {
+        let document_id = account_id.document_id();
+        if self.is_member(document_id)
+            || defers_to_object_access(object_type, method)
+            || (admits_calendar_delegate(object_type, method)
+                && may_manage_bookings(self, document_id))
+        {
             Ok(self)
         } else {
             Err(account_error(self, document_id))
@@ -133,12 +160,14 @@ impl JmapAuthorization for AccessToken {
                         Permission::JmapIdentityUpdate,
                         Permission::JmapIdentityDestroy,
                     ),
-                    SetRequestMethod::EmailSubmission(s) => validate_set(
+                    SetRequestMethod::EmailSubmission(s) => check_set(
                         s,
-                        self,
-                        Permission::JmapEmailSubmissionCreate,
-                        Permission::JmapEmailSubmissionUpdate,
-                        Permission::JmapEmailSubmissionDestroy,
+                        self.has_permissions(&[
+                            Permission::JmapEmailSubmissionCreate,
+                            Permission::EmailSend,
+                        ]),
+                        self.has_permission(Permission::JmapEmailSubmissionUpdate),
+                        self.has_permission(Permission::JmapEmailSubmissionDestroy),
                     ),
                     SetRequestMethod::PushSubscription(s) => validate_set(
                         s,
@@ -249,6 +278,7 @@ impl JmapAuthorization for AccessToken {
                 | MethodObject::SearchSnippet
                 | MethodObject::VacationResponse
                 | MethodObject::SieveScript
+                | MethodObject::Mdn
                 | MethodObject::Registry(_) => Permission::JmapEmailChanges,
             },
             RequestMethod::Copy(m) => match &m {
@@ -259,6 +289,8 @@ impl JmapAuthorization for AccessToken {
                 CopyRequestMethod::FileNode(_) => Permission::JmapFileNodeCopy,
             },
             RequestMethod::ImportEmail(_) => Permission::JmapEmailImport,
+            RequestMethod::MdnSend(_) => Permission::JmapEmailSubmissionCreate,
+            RequestMethod::MdnParse(_) => Permission::JmapEmailParse,
             RequestMethod::Parse(m) => match &m {
                 ParseRequestMethod::Email(_) => Permission::JmapEmailParse,
                 ParseRequestMethod::ContactCard(_) => Permission::JmapContactCardParse,

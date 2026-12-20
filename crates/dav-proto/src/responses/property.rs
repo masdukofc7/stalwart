@@ -8,12 +8,12 @@ use super::{XmlCdataEscape, XmlEscape};
 use crate::schema::{
     Namespace, Namespaces,
     property::{
-        ActiveLock, CalDavProperty, CardDavProperty, Comp, DavProperty, DavValue, LockDiscovery,
-        LockEntry, PrincipalProperty, Privilege, ReportSet, ResourceType, Rfc1123DateTime,
-        SupportedCollation, SupportedLock, WebDavProperty,
+        ActiveLock, AvailabilityNamespace, CalDavProperty, CardDavProperty, Comp, DavProperty,
+        DavValue, LockDiscovery, LockEntry, PrincipalProperty, Privilege, ReportSet, ResourceType,
+        Rfc1123DateTime, SupportedCollation, SupportedLock, WebDavProperty,
     },
     request::DavPropertyValue,
-    response::{Ace, AclRestrictions, Href, List, PropResponse, SupportedPrivilege},
+    response::{Ace, AclRestrictions, EmailAddress, Href, List, PropResponse, SupportedPrivilege},
 };
 use calcard::icalendar::ICalendarComponentType;
 use mail_parser::{DOW, DateTime, MONTH};
@@ -97,6 +97,7 @@ impl Display for DavValue {
             DavValue::Components(v) => v.fmt(f),
             DavValue::Collations(v) => v.fmt(f),
             DavValue::Href(v) => v.fmt(f),
+            DavValue::EmailAddresses(v) => v.fmt(f),
             DavValue::PrivilegeSet(v) => v.fmt(f),
             DavValue::Privileges(v) => v.fmt(f),
             DavValue::Acl(v) => v.fmt(f),
@@ -143,8 +144,6 @@ impl DavValue {
             Comp(ICalendarComponentType::VAlarm),
             Comp(ICalendarComponentType::Standard),
             Comp(ICalendarComponentType::Daylight),
-            Comp(ICalendarComponentType::VAvailability),
-            Comp(ICalendarComponentType::Available),
             Comp(ICalendarComponentType::Participant),
             Comp(ICalendarComponentType::VLocation),
             Comp(ICalendarComponentType::VResource),
@@ -207,6 +206,14 @@ impl DavProperty {
                 CalDavProperty::ScheduleDefaultCalendarURL => "A:schedule-default-calendar-URL",
                 CalDavProperty::ScheduleTag => "A:schedule-tag",
                 CalDavProperty::ScheduleCalendarTransp => "A:schedule-calendar-transp",
+                CalDavProperty::CalendarAvailability(AvailabilityNamespace::CalDav) => {
+                    "A:calendar-availability"
+                }
+                CalDavProperty::CalendarAvailability(AvailabilityNamespace::CalendarServer) => {
+                    "C:calendar-availability"
+                }
+                CalDavProperty::CalendarColor => "E:calendar-color",
+                CalDavProperty::CalendarOrder => "E:calendar-order",
             },
             DavProperty::Principal(prop) => match prop {
                 PrincipalProperty::AlternateURISet => "D:alternate-URI-set",
@@ -220,6 +227,7 @@ impl DavProperty {
                 PrincipalProperty::CalendarUserType => "A:calendar-user-type",
                 PrincipalProperty::ScheduleInboxURL => "A:schedule-inbox-URL",
                 PrincipalProperty::ScheduleOutboxURL => "A:schedule-outbox-URL",
+                PrincipalProperty::EmailAddressSet => "C:email-address-set",
             },
             DavProperty::Dead(name) => name.name(),
         }
@@ -227,7 +235,14 @@ impl DavProperty {
 
     pub fn namespace(&self) -> Namespace {
         match self {
-            DavProperty::WebDav(WebDavProperty::GetCTag) => Namespace::CalendarServer,
+            DavProperty::WebDav(WebDavProperty::GetCTag)
+            | DavProperty::Principal(PrincipalProperty::EmailAddressSet)
+            | DavProperty::CalDav(CalDavProperty::CalendarAvailability(
+                AvailabilityNamespace::CalendarServer,
+            )) => Namespace::CalendarServer,
+            DavProperty::CalDav(CalDavProperty::CalendarColor | CalDavProperty::CalendarOrder) => {
+                Namespace::AppleICal
+            }
             DavProperty::CardDav(_)
             | DavProperty::Principal(
                 PrincipalProperty::AddressbookHomeSet | PrincipalProperty::PrincipalAddress,
@@ -395,6 +410,12 @@ impl From<Vec<SupportedPrivilege>> for DavValue {
 impl From<Vec<Privilege>> for DavValue {
     fn from(v: Vec<Privilege>) -> Self {
         DavValue::Privileges(List(v))
+    }
+}
+
+impl From<Vec<EmailAddress>> for DavValue {
+    fn from(v: Vec<EmailAddress>) -> Self {
+        DavValue::EmailAddresses(List(v))
     }
 }
 

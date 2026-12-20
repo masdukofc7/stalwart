@@ -6,8 +6,9 @@
 
 use crate::api::IntoPushObject;
 use common::{
-    LONG_1D_SLUMBER, Server,
+    BuildServer, LONG_1D_SLUMBER, Server,
     auth::AccessToken,
+    cache::http_auth::RevocationEpoch,
     ipc::{PushNotification, ViewerStateChange},
 };
 use http_body_util::{StreamBody, combinators::BoxBody};
@@ -18,7 +19,8 @@ use hyper::{
 };
 use jmap_proto::{response::status::PushObject, types::state::State};
 use std::time::{Duration, Instant};
-use std::{future::Future, str::FromStr};
+use std::{future::Future, net::IpAddr, str::FromStr};
+use sync_wrapper::SyncFuture;
 use types::{id::Id, type_state::DataType};
 use utils::map::{bitmap::Bitmap, vec_map::VecMap};
 
@@ -33,6 +35,8 @@ pub trait EventSourceHandler: Sync + Send {
         &self,
         req: HttpRequest,
         access_token: AccessToken,
+        epoch: RevocationEpoch,
+        remote_ip: IpAddr,
     ) -> impl Future<Output = trc::Result<HttpResponse>> + Send;
 }
 
@@ -40,7 +44,9 @@ impl EventSourceHandler for Server {
     async fn handle_event_source(
         &self,
         req: HttpRequest,
-        access_token: AccessToken,
+        mut access_token: AccessToken,
+        mut revocation_epoch: RevocationEpoch,
+        remote_ip: IpAddr,
     ) -> trc::Result<HttpResponse> {
         // Parse query
         let mut ping = 0;
@@ -101,8 +107,10 @@ impl EventSourceHandler for Server {
         };
 
         // Register with push manager
+        let requested_types = types;
         access_token.restrict_data_types(&mut types);
         let mut push_rx = self.subscribe_push_manager(&access_token, types);
+        let inner = self.inner.clone();
         let mut changed: VecMap<Id, VecMap<DataType, State>> = VecMap::new();
         let throttle = self.core.jmap.event_source_throttle;
 
@@ -116,7 +124,35 @@ impl EventSourceHandler for Server {
                 let mut notifications = Vec::new();
 
                 loop {
-                    match tokio::time::timeout(timeout, push_rx.recv(&mut notifications)).await {
+                    let received = tokio::time::timeout(timeout, push_rx.recv(&mut notifications)).await;
+
+                    let server = inner.build_server();
+                    let renewal = match access_token
+                        .grant_id()
+                        .map(|_| server.inner.cache.grant_revocations.epoch())
+                    {
+                        Some(epoch) if epoch != revocation_epoch => {
+                            SyncFuture::new(server.renew_access_token(&access_token, remote_ip))
+                                .await
+                                .map(|renewed| {
+                                    revocation_epoch = epoch;
+                                    Some(renewed)
+                                })
+                        }
+                        _ => SyncFuture::new(server.refresh_access_token(&access_token, remote_ip)).await,
+                    };
+                    match renewal {
+                        Ok(Some(renewed)) => {
+                            if !renewed.push_scope_matches(&access_token, requested_types, types) {
+                                break;
+                            }
+                            access_token = renewed;
+                        }
+                        Ok(None) => (),
+                        Err(_) => break,
+                    }
+
+                    match received {
                         Ok(true) => for notification in notifications.drain(..) {
                             match notification {
                                 PushNotification::StateChange(state_change)
@@ -124,9 +160,13 @@ impl EventSourceHandler for Server {
                                     change: state_change,
                                     ..
                                 }) => {
-                                    let states = changed.get_mut_or_insert(state_change.account_id.into());
-                                    for type_state in state_change.types {
-                                        states.set(type_state, State::Exact(state_change.change_id));
+                                    let mut change_types = state_change.types;
+                                    change_types.intersection(&types);
+                                    if !change_types.is_empty() {
+                                        let states = changed.get_mut_or_insert(state_change.account_id.into());
+                                        for type_state in change_types {
+                                            states.set(type_state, State::Exact(state_change.change_id));
+                                        }
                                     }
                                 }
                                 PushNotification::CalendarAlert(calendar_alert) => {
@@ -137,9 +177,13 @@ impl EventSourceHandler for Server {
                                 }
                                 PushNotification::EmailPush(email_push) => {
                                     let state_change = email_push.to_state_change();
-                                    let states = changed.get_mut_or_insert(state_change.account_id.into());
-                                    for type_state in state_change.types {
-                                        states.set(type_state, State::Exact(state_change.change_id));
+                                    let mut change_types = state_change.types;
+                                    change_types.intersection(&types);
+                                    if !change_types.is_empty() {
+                                        let states = changed.get_mut_or_insert(state_change.account_id.into());
+                                        for type_state in change_types {
+                                            states.set(type_state, State::Exact(state_change.change_id));
+                                        }
                                     }
                                 }
                             }

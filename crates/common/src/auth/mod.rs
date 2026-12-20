@@ -6,6 +6,7 @@
 
 use crate::{
     auth::{active_script::ActiveScriptSlot, oauth::scope::OAuthScopes},
+    cache::http_auth::RevocationEpoch,
     expr::if_block::IfBlock,
     network::limiter::AccountLimits,
     storage::{ObjectQuota, encryption::AccountEncryption},
@@ -37,6 +38,7 @@ pub mod access_token;
 pub mod active_script;
 pub mod authentication;
 pub mod credential;
+pub mod link_token;
 pub mod oauth;
 pub mod passkey;
 pub mod permissions;
@@ -86,6 +88,10 @@ pub struct DomainCache {
 
 pub const DOMAIN_FLAG_RELAY: u8 = 1;
 pub const DOMAIN_FLAG_SUB_ADDRESSING: u8 = 1 << 1;
+pub const DOMAIN_FLAG_DKIM2_STRICT: u8 = 1 << 3;
+pub const DOMAIN_FLAG_DNS_MANAGED: u8 = 1 << 4;
+pub const DOMAIN_FLAG_SUB_ADDRESSING_LOCAL_LOOKUP: u8 = 1 << 5;
+pub const DOMAIN_FLAG_DISABLED: u8 = 1 << 6;
 
 // SPDX-SnippetBegin
 // SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
@@ -136,6 +142,9 @@ impl AccountStorage {
 }
 
 pub const ACCOUNT_IS_USER: u64 = 1;
+pub const ACCOUNT_IS_ROOM: u64 = 1 << 1;
+pub const ACCOUNT_IS_EQUIPMENT: u64 = 1 << 2;
+pub(crate) const ACCOUNT_TYPE_MASK: u64 = ACCOUNT_IS_USER | ACCOUNT_IS_ROOM | ACCOUNT_IS_EQUIPMENT;
 
 #[derive(Debug, Clone)]
 pub struct RoleCache {
@@ -174,6 +183,7 @@ pub struct AccessToken {
     scope_idx: usize,
     inner: Arc<AccessTokenInner>,
     token_scope: Option<TokenScope>,
+    revocation_epoch: RevocationEpoch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +381,7 @@ impl BuildAccessToken for Arc<AccessTokenInner> {
             scope_idx: 0,
             inner: self,
             token_scope: None,
+            revocation_epoch: RevocationEpoch::default(),
         }
     }
 }
@@ -427,6 +438,10 @@ impl AccountCache {
 impl DomainCache {
     pub fn name(&self) -> &str {
         self.names.first().map(|s| s.as_ref()).unwrap_or_default()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        (self.flags & DOMAIN_FLAG_DISABLED) == 0
     }
 
     // SPDX-SnippetBegin

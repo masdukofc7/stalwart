@@ -98,6 +98,7 @@ impl CardMkColRequestHandler for Server {
         .await?;
 
         // Build file container
+        let personal_id = access_token.personal_id(account_id, Collection::AddressBook);
         let mut book = AddressBook {
             name: name.to_string(),
             preferences: vec![AddressBookPreferences {
@@ -116,12 +117,7 @@ impl CardMkColRequestHandler for Server {
         if let Some(mut mkcol) = request {
             let mut prop_stat = PropStatBuilder::default();
             let dead = DeadPatch::take_values(&mut mkcol.props, DisplayName::Live);
-            self.apply_addressbook_properties(
-                access_token.personal_id(account_id, Collection::AddressBook),
-                &mut book,
-                mkcol.props,
-                &mut prop_stat,
-            );
+            self.apply_addressbook_properties(personal_id, &mut book, mkcol.props, &mut prop_stat);
             dead_write = dead
                 .apply(
                     self,
@@ -137,9 +133,11 @@ impl CardMkColRequestHandler for Server {
                 .caused_by(trc::location!())?;
             if prop_stat.has_errors() {
                 prop_stat.fail_dependencies();
+                let namespaces = prop_stat.namespaces();
                 return Ok(HttpResponse::new(StatusCode::FORBIDDEN).with_xml_body(
                     MkColResponse::new(prop_stat.build())
                         .with_namespace(Namespace::CardDav)
+                        .with_namespaces(namespaces)
                         .to_string(),
                 ));
             }
@@ -149,6 +147,7 @@ impl CardMkColRequestHandler for Server {
         }
 
         // Prepare write batch
+        book.sync_owner_preferences(account_id, personal_id);
         if let Some(dead_write) = &dead_write {
             book.set_metadata_kinds(dead_write.kinds);
         }
@@ -171,10 +170,12 @@ impl CardMkColRequestHandler for Server {
             .etag();
 
         if let Some(prop_stat) = return_prop_stat {
+            let namespaces = prop_stat.namespaces();
             Ok(HttpResponse::new(StatusCode::CREATED)
                 .with_xml_body(
                     MkColResponse::new(prop_stat.build())
                         .with_namespace(Namespace::CardDav)
+                        .with_namespaces(namespaces)
                         .to_string(),
                 )
                 .with_etag_opt(etag))

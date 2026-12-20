@@ -9,7 +9,8 @@ use crate::{
     core::{Session, SessionAddress, SessionData, State},
     inbound::{dkim::DkimSign, milter::Modification, session::INSUFFICIENT_STORAGE},
     queue::{
-        self, Message, MessageSource, MessageWrapper, Metadata, QueueEnvelope, RCPT_SPAM_MASK,
+        self, FROM_VERIFIED_RETURN_PATH, Message, MessageSource, MessageWrapper, Metadata,
+        QueueEnvelope, RCPT_SPAM_MASK,
         dsn::PropagateDsn,
         quota::HasQueueQuota,
         rcpt_spam_flag,
@@ -47,7 +48,8 @@ use mail_parser::{AddressList, MessageParser, PartKind, thread_name};
 use registry::schema::structs::Rate;
 use sieve::{Envelope, runtime::Variable};
 use smtp_proto::{
-    MAIL_BY_RETURN, RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER, RCPT_NOTIFY_SUCCESS,
+    MAIL_BY_RETURN, MAIL_SMTPUTF8, RCPT_NOTIFY_DELAY, RCPT_NOTIFY_FAILURE, RCPT_NOTIFY_NEVER,
+    RCPT_NOTIFY_SUCCESS,
 };
 use std::{
     borrow::Cow,
@@ -479,20 +481,47 @@ impl<T: SessionStream> Session<T> {
                 if origin == MessageOrigin::Client
                     && !self.is_authenticated()
                     && dmarc_output.domain().is_empty()
-                    && let Some((author_domain, other_domain)) =
-                        conflicting_author_domains(parsed_message.all_from())
                 {
-                    trc::event!(
-                        Smtp(SmtpEvent::MultipleFromDomains),
-                        SpanId = self.data.session_id,
-                        Domain = vec![
-                            trc::Value::String(author_domain.as_ref().into()),
-                            trc::Value::String(other_domain.as_ref().into()),
-                        ],
-                    );
+                    if let Some((author_domain, other_domain)) =
+                        conflicting_author_domains(parsed_message.all_from())
+                    {
+                        trc::event!(
+                            Smtp(SmtpEvent::MultipleFromDomains),
+                            SpanId = self.data.session_id,
+                            Domain = vec![
+                                trc::Value::String(author_domain.as_ref().into()),
+                                trc::Value::String(other_domain.as_ref().into()),
+                            ],
+                        );
 
-                    return (&b"550 5.7.1 Multiple author domains in From header are not allowed.\r\n"[..])
-                        .into();
+                        return (&b"550 5.7.1 Multiple author domains in From header are not allowed.\r\n"[..])
+                            .into();
+                    }
+
+                    if parsed_message.all_from().next().is_none() {
+                        trc::event!(
+                            Smtp(SmtpEvent::MessageParseFailed),
+                            SpanId = self.data.session_id,
+                            Reason = "Missing From header.",
+                        );
+
+                        return (&b"550 5.7.1 Missing author address in From header.\r\n"[..])
+                            .into();
+                    }
+
+                    if parsed_message.all_from().any(|list| {
+                        list.mailboxes()
+                            .any(|mailbox| mailbox.address().is_some() || mailbox.name().is_none())
+                    }) {
+                        trc::event!(
+                            Smtp(SmtpEvent::MessageParseFailed),
+                            SpanId = self.data.session_id,
+                            Reason = "Invalid author address in From header.",
+                        );
+
+                        return (&b"550 5.7.1 Invalid author address in From header.\r\n"[..])
+                            .into();
+                    }
                 }
 
                 let dmarc_result = dmarc_output.result();
@@ -852,9 +881,17 @@ impl<T: SessionStream> Session<T> {
         } else {
             MessageSource::Authenticated
         };
+        let has_verified_return_path = self.data.spf_mail_from.as_ref().is_some_and(|spf| {
+            matches!(spf.result(), SpfResult::Pass)
+                && !mail_from.address.is_empty()
+                && spf.domain().eq_ignore_ascii_case(&mail_from.domain)
+        });
         let mut message = self
             .build_message(mail_from, rcpt_to, source, message_id, self.data.session_id)
             .await;
+        if has_verified_return_path {
+            message.message.flags |= FROM_VERIFIED_RETURN_PATH;
+        }
 
         // Add Return-Path
         if self.eval_if(&dc.add_return_path).await.unwrap_or(true) {
@@ -956,6 +993,13 @@ impl<T: SessionStream> Session<T> {
         let created = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        let smtputf8 = if !mail_from.address.is_ascii()
+            || rcpt_to.iter().any(|rcpt| !rcpt.address.is_ascii())
+        {
+            MAIL_SMTPUTF8
+        } else {
+            0
+        };
         let mut message = Message {
             created,
             return_path: mail_from
@@ -963,7 +1007,7 @@ impl<T: SessionStream> Session<T> {
                 .to_lowercase_address(false)
                 .into_boxed_str(),
             recipients: Vec::with_capacity(rcpt_to.len()),
-            flags: mail_from.flags | source.flags(),
+            flags: mail_from.flags | source.flags() | smtputf8,
             priority: self.data.priority,
             size: 0,
             env_id: mail_from.dsn_info.as_deref().map(Box::from),

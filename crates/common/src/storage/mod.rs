@@ -46,7 +46,7 @@ pub struct ObjectQuota([u32; StorageQuota::COUNT]);
 // SPDX-License-Identifier: LicenseRef-SEL
 #[cfg(feature = "enterprise")]
 #[derive(Debug, Clone)]
-pub struct TenantQuota([u32; TenantStorageQuota::COUNT - 1]);
+pub struct TenantQuota([u32; TenantStorageQuota::COUNT]);
 // SPDX-SnippetEnd
 
 impl Server {
@@ -157,13 +157,5 @@ impl Server {
             .await
             .caused_by(trc::location!())
             .map(|_| (pending, due))
-    }
-
-    #[cfg(not(feature = "enterprise"))]
-    pub async fn logo_resource(
-        &self,
-        _: &str,
-    ) -> trc::Result<Option<crate::manager::application::Resource<bytes::Bytes>>> {
-        Ok(None)
     }
 }

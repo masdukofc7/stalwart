@@ -9,7 +9,7 @@ use self::{
     lexer::{StringConstant, tokenizer::TokenInfo},
 };
 use crate::{
-    Compiler, Envelope, FunctionMap,
+    Compiler, Envelope, FunctionMap, RegexDialect,
     runtime::{RuntimeError, tests::glob::CompiledGlob},
 };
 use ahash::{AHashMap, AHashSet};
@@ -383,7 +383,28 @@ impl Compiler {
             functions: AHashMap::new(),
             no_capability_check: false,
             disabled_capabilities: AHashSet::new(),
+            unknown_capabilities_disabled: false,
+            regex_dialect: RegexDialect::Extended,
+            max_regex_weight: usize::MAX,
         }
+    }
+
+    pub fn set_regex_dialect(&mut self, dialect: RegexDialect) {
+        self.regex_dialect = dialect;
+    }
+
+    pub fn with_regex_dialect(mut self, dialect: RegexDialect) -> Self {
+        self.regex_dialect = dialect;
+        self
+    }
+
+    pub fn set_max_regex_weight(&mut self, weight: usize) {
+        self.max_regex_weight = weight;
+    }
+
+    pub fn with_max_regex_weight(mut self, weight: usize) -> Self {
+        self.max_regex_weight = weight;
+        self
     }
 
     pub fn set_max_header_size(&mut self, size: usize) {
@@ -506,6 +527,11 @@ impl Compiler {
         for capability in capabilities {
             self.unset_capability(capability);
         }
+        self
+    }
+
+    pub fn without_unknown_capabilities(mut self) -> Self {
+        self.unknown_capabilities_disabled = true;
         self
     }
 }
